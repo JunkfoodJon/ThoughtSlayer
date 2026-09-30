@@ -1,0 +1,48 @@
+; ts_wfp.inf — install metadata for the ThoughtSlayer WFP callout driver.
+;
+; OPTIONAL FOR DEV: the app loads the driver via the SCM directly
+; (core/driver_service.rs → CreateServiceW/StartServiceW), which needs no INF.
+; This INF exists for the PRODUCTION path — building a catalog (.cat) for
+; Microsoft attestation signing (WFP_KERNEL_PLAN.md §6.2) — and for manual
+; `pnputil`/`sc` installs. VERIFY against a WDK "Empty WDM Driver" template INF
+; on the VM before shipping.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = ActivityMonitor
+ClassGuid   = {b86dff51-a31e-4bac-b3cf-e8cfe75c9fc2}
+Provider    = %ManufacturerName%
+CatalogFile = ts_wfp.cat
+DriverVer   = ; set by stampinf at build time
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12          ; %windir%\System32\drivers
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+ts_wfp.sys = 1,,
+
+[DefaultInstall.NTamd64]
+CopyFiles = ts_wfp.CopyFiles
+
+[DefaultInstall.NTamd64.Services]
+AddService = %ServiceName%,,ts_wfp.Service
+
+[ts_wfp.CopyFiles]
+ts_wfp.sys
+
+[ts_wfp.Service]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1            ; SERVICE_KERNEL_DRIVER
+StartType     = 3            ; SERVICE_DEMAND_START (matches driver_service.rs)
+ErrorControl  = 1            ; SERVICE_ERROR_NORMAL
+ServiceBinary = %12%\ts_wfp.sys
+
+[Strings]
+ManufacturerName = "ThoughtSlayer"
+DiskName         = "ThoughtSlayer WFP Driver Install Disk"
+ServiceName      = "ThoughtSlayerWfp"
+ServiceDesc      = "ThoughtSlayer WFP callout driver"

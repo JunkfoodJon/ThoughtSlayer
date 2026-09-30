@@ -1,0 +1,63 @@
+{
+  "_comment": "Honeypot detection configuration for ThoughtSlayer.  All values are optional \u2014 the engine uses built-in defaults for any key not present.  thresholds.suspicious: score at which an advisory alert fires.  thresholds.honeypot: score at which the IP is classified FOE.  safe_asn_substrings: ASN orgs that should NEVER trigger the hosting-ASN or port-diversity indicators (CDN protection).",
+  "thresholds": {
+    "suspicious": 30,
+    "honeypot": 60
+  },
+  "weights": {
+    "port_diversity": 25,
+    "honeypot_ports": 30,
+    "legacy_modern_mix": 20,
+    "hosting_asn": 15,
+    "threat_intel_overlap": 15,
+    "multi_process": 10,
+    "beaconing": 25
+  },
+  "honeypot_ports": [
+    2222,
+    2323,
+    5555,
+    8080,
+    8443,
+    9200,
+    11211,
+    6379,
+    3306,
+    1433
+  ],
+  "legacy_ports": [
+    21,
+    23,
+    25,
+    135,
+    139,
+    445
+  ],
+  "modern_ports": [
+    443,
+    8443,
+    993
+  ],
+  "suspicious_asn_substrings": [
+    "digitalocean",
+    "linode",
+    "vultr",
+    "hetzner",
+    "ovh",
+    "choopa",
+    "hostwinds",
+    "research",
+    "university",
+    "honeypot",
+    "canary"
+  ],
+  "safe_asn_substrings": [
+    "cloudflare",
+    "akamai",
+    "fastly",
+    "amazon",
+    "microsoft",
+    "google",
+    "apple"
+  ]
+}

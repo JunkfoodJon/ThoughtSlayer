@@ -1,0 +1,42 @@
+[package]
+name = "thoughtslayer"
+version = "0.1.0"
+edition = "2021"
+description = "Network sentinel — CRT-styled connection monitor"
+license = "MIT"
+authors = ["JunkfoodJon"]
+repository = "https://github.com/JunkfoodJon/ThoughtSlayer"
+
+[lib]
+name = "thoughtslayer"
+path = "src/lib.rs"
+
+# The binary embeds a requireAdministrator manifest (build.rs), so its unit-test
+# harness cannot launch unelevated. Disable the bin test target — all tests live
+# in the library crate and run via `cargo test` normally.
+[[bin]]
+name = "thoughtslayer"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+eframe = "0.28"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+maxminddb = "0.24"
+ipnet = "2"
+log = "0.4"
+env_logger = "0.11"
+rand = "0.8"
+chrono = { version = "0.4", features = ["clock"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+tray-icon = "0.19"
+
+[build-dependencies]
+winres = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+codegen-units = 1

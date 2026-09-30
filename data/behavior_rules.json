@@ -1,0 +1,63 @@
+{
+  "_comment": "ThoughtSlayer Behavioural Rule Engine — edit this file to customize alerts.",
+  "_metrics": {
+    "conn_rate":         "Total new connections from the process within window_secs",
+    "country_diversity": "Number of distinct destination countries within window_secs"
+  },
+  "rules": [
+    {
+      "id":          "svchost_burst",
+      "process":     "svchost.exe",
+      "metric":      "conn_rate",
+      "threshold":   10,
+      "window_secs": 10,
+      "action":      "alert",
+      "description": "svchost.exe connection burst"
+    },
+    {
+      "id":          "powershell_rate",
+      "process":     "powershell.exe",
+      "metric":      "conn_rate",
+      "threshold":   5,
+      "window_secs": 30,
+      "action":      "alert",
+      "description": "PowerShell connection burst"
+    },
+    {
+      "id":          "cmd_rate",
+      "process":     "cmd.exe",
+      "metric":      "conn_rate",
+      "threshold":   3,
+      "window_secs": 30,
+      "action":      "alert",
+      "description": "cmd.exe unexpected connections"
+    },
+    {
+      "id":          "wscript_rate",
+      "process":     "wscript.exe",
+      "metric":      "conn_rate",
+      "threshold":   3,
+      "window_secs": 30,
+      "action":      "alert",
+      "description": "wscript.exe unexpected connections"
+    },
+    {
+      "id":          "multi_country",
+      "process":     "*",
+      "metric":      "country_diversity",
+      "threshold":   5,
+      "window_secs": 60,
+      "action":      "alert",
+      "description": "Process contacting many countries"
+    },
+    {
+      "id":          "explorer_burst",
+      "process":     "explorer.exe",
+      "metric":      "conn_rate",
+      "threshold":   20,
+      "window_secs": 30,
+      "action":      "alert",
+      "description": "explorer.exe unexpected connection burst"
+    }
+  ]
+}

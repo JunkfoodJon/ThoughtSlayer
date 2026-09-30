@@ -1,0 +1,4 @@
+{
+  "_comment": "Per-process network policies for ThoughtSlayer. Each key is a process name (case-insensitive). allowed_cidrs: list of CIDR ranges the process may connect to. allowed_ports: list of allowed remote ports. action: 'alert' (flag as FOE) or 'block' (flag + auto-block). Empty allowed_cidrs means any IP is OK (port-only check). Empty allowed_ports means any port is OK (CIDR-only check).",
+  "policies": {}
+}

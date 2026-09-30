@@ -1,0 +1,48 @@
+# Build output
+/rust/target/
+*.obj
+*.pdb
+
+# GeoIP databases are never committed (MaxMind GeoLite2 may not be
+# redistributed; DB-IP Lite is downloaded by the app on request).
+*.mmdb
+*.mmdb.gz
+
+# data/ holds everything the app writes at run time: history, baselines,
+# ledgers, exports, case files, quarantine, crash.log, your home location,
+# downloaded threat lists (their publishers' terms) and GeoIP databases.
+# Only the shipped defaults are tracked; everything else there is ignored.
+/data/*
+!/data/auto_update.json
+!/data/behavior_rules.json
+!/data/friends.json
+!/data/honeypot_config.json
+!/data/process_policies.json
+!/data/ne_cache/
+/data/ne_cache/*
+!/data/ne_cache/coastline_50m.geojson
+!/data/ne_cache/borders_50m.geojson
+!/data/ne_cache/coastline_10m.geojson
+
+# Installer and zip output (installer/package.ps1)
+/rust/installer/out/
+
+# Preview harness output
+/rust/tools/preview/run/
+/rust/tools/preview/*.png
+/rust/tools/preview/perf*.txt
+/rust/tools/preview/perf_*.err
+/rust/tools/preview/perf_*.out
+
+# Kernel driver build output and test certificates
+/rust/driver/ts_wfp/x64/
+/rust/driver/ts_wfp/*.cer
+/rust/driver/ts_wfp/*.pfx
+
+# Crash dumps and editor / tool state
+crash_*.txt
+*.dmp
+.vs/
+.vscode/
+.idea/
+.claude/

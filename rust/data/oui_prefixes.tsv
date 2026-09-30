@@ -1,0 +1,22 @@
+# MAC OUI prefix -> vendor, one PREFIX<TAB>VENDOR per line ("#" comments ignored).
+# Deliberately small and high-confidence rather than a large, partially-guessed
+# database — a wrong vendor label is worse for a security tool than "unknown".
+# A device with a locally-administered MAC (bit 0x02 of the first octet set)
+# never resolves here regardless of prefix; those are flagged separately as
+# "(randomized MAC)" since the OUI is not the manufacturer's.
+#
+# Notably covers virtualization/hypervisor NICs — a VM or emulator quietly
+# appearing on your LAN is itself a useful signal. Extend this file with more
+# PREFIX<TAB>VENDOR lines as you confirm them; unmatched prefixes just show
+# "unknown" rather than a guess.
+08:00:27	VirtualBox (Oracle)
+0A:00:27	VirtualBox (Oracle, host-only adapter)
+00:50:56	VMware
+00:0C:29	VMware
+00:05:69	VMware
+00:1C:42	Parallels
+00:15:5D	Microsoft Hyper-V
+52:54:00	QEMU/KVM
+B8:27:EB	Raspberry Pi Foundation
+DC:A6:32	Raspberry Pi Trading
+E4:5F:01	Raspberry Pi Trading
