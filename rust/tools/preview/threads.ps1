@@ -19,5 +19,5 @@ try {
 } finally {
     Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 700
-    & logman stop ThoughtSlayerETW-Preview -ets *> $null
+    foreach ($n in 'ThoughtSlayerETW-Preview', 'ThoughtSlayerETW-Preview-File') { & logman stop $n -ets *> $null }
 }

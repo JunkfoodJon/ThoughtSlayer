@@ -38,6 +38,9 @@ const MULTI_TECHNIQUE_BONUS: u32 = 20;
 /// Score bonus per additional process in the incident's tree (max 3 counted):
 /// detections spreading parent → child is itself an execution-chain signal.
 const CROSS_PROCESS_BONUS: u32 = 15;
+/// Detections of one address this close together are one event (see
+/// `Incident::is_multistage`).
+const SAME_EVENT_SECS: f64 = 2.0;
 
 /// Shared session / service roots. Ancestry is truncated at the first of
 /// these: everything a user launches descends from explorer.exe, and most
@@ -133,8 +136,21 @@ impl Incident {
 
     /// True once the chain spans two or more distinct ATT&CK techniques — a real
     /// multi-stage sequence rather than a single repeated detection.
+    ///
+    /// Two detections of the same address within `SAME_EVENT_SECS` are one
+    /// event described twice, not two stages: a single connection on a new
+    /// port to an unusual place raises BASELINE and ANOMALY together, and
+    /// that used to count as a chain (and held the dashboard at ACT NOW).
     pub fn is_multistage(&self) -> bool {
-        self.distinct_techniques().len() >= 2
+        let mut stages: Vec<(&'static str, f64, Option<&str>)> = Vec::new();
+        for s in &self.chain {
+            let seen = stages.iter().any(|(t, ts, remote)| {
+                *t == s.technique
+                    || (remote.is_some() && *remote == s.remote.as_deref() && (s.ts - ts).abs() <= SAME_EVENT_SECS)
+            });
+            if !seen { stages.push((s.technique, s.ts, s.remote.as_deref())); }
+        }
+        stages.len() >= 2
     }
 }
 
@@ -349,6 +365,25 @@ mod tests {
         let inc = &e.ranked()[0];
         assert_eq!(inc.chain.len(), 3);
         assert!(inc.is_multistage(), "IntelHit(T1071)+Baseline(T1571) span 2 techniques");
+    }
+
+    #[test]
+    fn one_connection_described_twice_is_not_a_chain() {
+        // A new port that is also off-profile: BASELINE and ANOMALY for the
+        // same address in the same instant. One event, not two stages.
+        let mut e = CorrelationEngine::new();
+        e.ingest(&sig(1000.0, "app.exe", SignalKind::BaselineDeviation, 45, Some("5.6.7.8")));
+        e.ingest(&sig(1000.4, "app.exe", SignalKind::BehaviorAnomaly, 75, Some("5.6.7.8")));
+        assert_eq!(e.multistage_count(), 0, "the same address at the same moment is one event");
+        // The same two detections a minute apart, or to different addresses, are stages.
+        let mut e = CorrelationEngine::new();
+        e.ingest(&sig(1000.0, "app.exe", SignalKind::BaselineDeviation, 45, Some("5.6.7.8")));
+        e.ingest(&sig(1060.0, "app.exe", SignalKind::BehaviorAnomaly, 75, Some("5.6.7.8")));
+        assert_eq!(e.multistage_count(), 1);
+        let mut e = CorrelationEngine::new();
+        e.ingest(&sig(1000.0, "app.exe", SignalKind::BaselineDeviation, 45, Some("5.6.7.8")));
+        e.ingest(&sig(1000.4, "app.exe", SignalKind::BehaviorAnomaly, 75, Some("9.9.9.9")));
+        assert_eq!(e.multistage_count(), 1);
     }
 
     #[test]

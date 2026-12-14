@@ -39,9 +39,15 @@ foreach ($v in $Views) {
     } catch {
         $lines += ("{0,-16} ERROR {1}" -f $v, $_.Exception.Message); $lines[-1]
     } finally {
+        # The actions:freeze hook pauses a ping child; a force-kill can't thaw
+        # it, so end that child (only the preview's own) first.
+        if ($p) {
+            Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='PING.EXE'" -ErrorAction SilentlyContinue |
+                ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        }
         if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
         Start-Sleep -Milliseconds 700
-        & logman stop ThoughtSlayerETW-Preview -ets *> $null
+        foreach ($n in 'ThoughtSlayerETW-Preview', 'ThoughtSlayerETW-Preview-File') { & logman stop $n -ets *> $null }
         Start-Sleep -Seconds 3
     }
 }

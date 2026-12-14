@@ -14,6 +14,14 @@
 //!   Only public destinations reach here — LAN/loopback are classified Friend
 //!   earlier in the pipeline — so Enforce controls *external* egress, not local.
 //!
+//! **Down the process tree (BATCH4 I-2).** A program held to an allowlist
+//! must not escape it by starting `powershell` or `curl`. A child is held to
+//! every policied ancestor's policy (up to `INHERIT_DEPTH` levels), each in
+//! its own mode, unless that ancestor's policy says `"children": "free"`
+//! (one click in the workbench, undoable); the strictest violation wins.
+//! Windows' own and shell processes never pass a policy down
+//! (`passes_to_children`): one on explorer.exe holds explorer.exe only.
+//!
 //! Config: data/process_policies.json
 
 use std::collections::{HashMap, HashSet};
@@ -39,6 +47,23 @@ pub struct ProcessPolicy {
     pub allowed_ports: HashSet<u16>,
     pub action:        String,  // "alert" or "block" (Monitor mode)
     pub mode:          PolicyMode,
+    /// Programs it starts are NOT held to this policy (default: they are).
+    pub children_free: bool,
+}
+
+/// How many ancestors up a child inherits a policy from: the whole chain
+/// the resolver keeps (`cmd → cmd → cmd → curl` must not slip out).
+pub const INHERIT_DEPTH: usize = 6;
+
+/// Whether a policy on `process_name` holds the programs it starts. Never
+/// for Windows' own and shell processes (explorer, svchost, services,
+/// wininit, userinit, sihost and the rest `is_protected_process` names):
+/// nearly every program descends from one, so inheriting from it would put
+/// the whole PC on that one allowlist. A policy on one of them applies to
+/// that process only (Protect: never lock the user out).
+pub fn passes_to_children(process_name: &str) -> bool {
+    !(crate::core::action_center::is_protected_process(process_name)
+        || process_name.trim().eq_ignore_ascii_case("userinit.exe"))
 }
 
 #[derive(Debug, Clone)]
@@ -73,7 +98,13 @@ struct PolicyRaw {
     action: String,
     #[serde(default = "default_mode")]
     mode: String, // "monitor" | "enforce"
+    /// "inherit" (default): programs it starts are held to it; "free": they aren't.
+    #[serde(default = "default_children", skip_serializing_if = "is_inherit")]
+    children: String,
 }
+
+fn default_children() -> String { "inherit".to_string() }
+fn is_inherit(s: &String) -> bool { !s.eq_ignore_ascii_case("free") }
 
 fn default_action() -> String { "alert".to_string() }
 fn default_mode() -> String { "monitor".to_string() }
@@ -176,6 +207,42 @@ impl ProcessPolicyEngine {
         })
     }
 
+    /// A program started (directly or up to `INHERIT_DEPTH` levels) by ones
+    /// with a policy: checked against EVERY such ancestor's policy that holds
+    /// its children, and the strictest violation wins (a block over an
+    /// alert; the nearest of equals). An ancestor that frees its children
+    /// frees them from its own policy only, and the program's own policy
+    /// (the tracker checks that) never loosens an ancestor's. `chain` is the
+    /// ancestors' names, nearest first. Returns (ancestor, violation).
+    pub fn check_inherited(&self, process_name: &str, chain: &[String], remote_ip: &str, remote_port: u16)
+        -> Option<(String, PolicyViolation)>
+    {
+        if process_name.is_empty() { return None; }
+        let me = process_name.to_lowercase();
+        let mut worst: Option<(String, PolicyViolation)> = None;
+        for anc in chain.iter().take(INHERIT_DEPTH) {
+            let key = anc.to_lowercase();
+            if key == me || !passes_to_children(&key) { continue; }
+            let Some(pol) = self.policies.get(&key) else { continue };
+            if pol.children_free { continue; }
+            let Some(v) = self.check(anc, remote_ip, remote_port) else { continue };
+            let stricter = worst.as_ref().map_or(true, |(_, w)| v.action == "block" && w.action != "block");
+            if stricter { worst = Some((anc.clone(), v)); }
+        }
+        let (anc, mut v) = worst?;
+        v.reason = format!("{} (inherited from {}, which started it)", v.reason, anc);
+        v.process_name = process_name.to_string();
+        Some((anc, v))
+    }
+
+    /// Free (or hold) the programs `process_name` starts. No-op if absent.
+    pub fn set_children_free(&mut self, process_name: &str, free: bool) -> bool {
+        match self.policies.get_mut(&process_name.to_lowercase()) {
+            Some(p) if p.children_free != free => { p.children_free = free; self.save(); true }
+            _ => false,
+        }
+    }
+
     /// Number of policies in Enforce (Zero-Trust default-deny) mode.
     pub fn enforce_count(&self) -> usize {
         self.policies.values().filter(|p| p.mode == PolicyMode::Enforce).count()
@@ -210,6 +277,7 @@ impl ProcessPolicyEngine {
             allowed_ports: HashSet::new(),
             action:        default_action(),
             mode:          PolicyMode::Monitor, // new policies never start enforcing
+            children_free: false,
         })
     }
 
@@ -288,6 +356,32 @@ impl ProcessPolicyEngine {
         }
     }
 
+    /// What `allow(process, Some(ip), port)` would add right now: (the
+    /// address is new, the port is new). Lets an undo take back only that.
+    pub fn would_add(&self, process_name: &str, ip: &str, port: Option<u16>) -> (bool, bool) {
+        let pol = self.policies.get(&process_name.to_lowercase());
+        let cidr_new = exact_cidr(ip).map_or(false, |c| pol.map_or(true, |p| !p.allowed_cidrs.contains(&c)));
+        let port_new = port.map_or(false, |pt| pol.map_or(true, |p| !p.allowed_ports.contains(&pt)));
+        (cidr_new, port_new)
+    }
+
+    /// Take back what one "allow" added: the address and/or the port, and
+    /// nothing that was on the list before it. Returns whether anything changed.
+    pub fn unallow(&mut self, process_name: &str, ip: Option<&str>, port: Option<u16>) -> bool {
+        let cidr = ip.and_then(exact_cidr);
+        let changed = match self.policies.get_mut(&process_name.to_lowercase()) {
+            Some(p) => {
+                let before = (p.allowed_cidrs.len(), p.allowed_ports.len());
+                if let Some(c) = cidr { p.allowed_cidrs.retain(|x| *x != c); }
+                if let Some(pt) = port { p.allowed_ports.remove(&pt); }
+                (p.allowed_cidrs.len(), p.allowed_ports.len()) != before
+            }
+            None => false,
+        };
+        if changed { self.save(); }
+        changed
+    }
+
     /// Remove `ip` (its exact /32 or /128) from `process_name`'s allow-list —
     /// the inverse of `allow(process, Some(ip), _)`. Returns whether anything
     /// changed.
@@ -326,6 +420,7 @@ impl ProcessPolicyEngine {
                 allowed_ports: ports,
                 action:        p.action.clone(),
                 mode:          match p.mode { PolicyMode::Enforce => "enforce", PolicyMode::Monitor => "monitor" }.to_string(),
+                children:      if p.children_free { "free" } else { "inherit" }.to_string(),
             });
         }
         let file = PolicyFile { policies, comment: self.comment.clone() };
@@ -344,7 +439,10 @@ impl ProcessPolicyEngine {
         }
         let content = match fs::read_to_string(&self.path) {
             Ok(c) => c,
-            Err(_) => { self.policies = HashMap::new(); return; }
+            // The file is there but can't be read as text. It used to load as
+            // "no policies" (Enforce silently off) and the next change saved
+            // over it. Set it aside like an unparsable one; ALERTS says so.
+            Err(_) => { let _ = crate::utils::fsx::quarantine(&self.path); self.policies = HashMap::new(); return; }
         };
         let data: PolicyFile = match serde_json::from_str(&content) {
             Ok(d) => d,
@@ -364,6 +462,7 @@ impl ProcessPolicyEngine {
                 allowed_ports: raw.allowed_ports.into_iter().collect(),
                 action:        raw.action,
                 mode,
+                children_free: raw.children.eq_ignore_ascii_case("free"),
             });
         }
         self.policies = policies;
@@ -420,12 +519,106 @@ fn network_cidr(ip: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn undoing_an_allow_takes_back_only_what_it_added() {
+        let path = std::env::temp_dir().join(format!("ts_policy_unallow_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut e = ProcessPolicyEngine::new(&path);
+        // The policy already allows 5.6.7.8 on 443.
+        assert!(e.allow("app.exe", Some("5.6.7.8"), Some(443)));
+        // Allowing it from a :8443 violation adds only the port.
+        assert_eq!(e.would_add("App.exe", "5.6.7.8", Some(8443)), (false, true));
+        assert!(e.allow("app.exe", Some("5.6.7.8"), Some(8443)));
+        // The undo removes the port and leaves the address that was there before.
+        assert!(e.unallow("app.exe", None, Some(8443)));
+        assert!(e.check("app.exe", "5.6.7.8", 443).is_none(), "the address it had is still allowed");
+        assert!(e.check("app.exe", "5.6.7.8", 8443).is_some(), "the added port is gone");
+        // A new address on a listed port: only the address comes back out.
+        assert_eq!(e.would_add("app.exe", "9.9.9.9", Some(443)), (true, false));
+        assert!(e.allow("app.exe", Some("9.9.9.9"), Some(443)));
+        assert!(e.unallow("app.exe", Some("9.9.9.9"), None));
+        assert!(e.check("app.exe", "5.6.7.8", 443).is_none(), "port 443 was not touched");
+        let _ = std::fs::remove_file(&path);
+    }
+
     fn engine(tag: &str, json: &str) -> ProcessPolicyEngine {
         let dir = std::env::temp_dir().join(format!("ts_policy_{tag}"));
         let _ = fs::create_dir_all(&dir);
         let p = dir.join("process_policies.json");
         fs::write(&p, json).unwrap();
         ProcessPolicyEngine::new(&p)
+    }
+
+    #[test]
+    fn programs_a_policied_program_starts_are_held_to_its_policy() {
+        let mut e = engine("inherit", r#"{"policies":{"app.exe":{"allowed_cidrs":["1.2.3.4/32"],"mode":"enforce"}}}"#);
+        let chain = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // powershell started by app.exe: held to app.exe's allowlist, blocked like it.
+        let (anc, v) = e.check_inherited("powershell.exe", &chain(&["app.exe", "explorer.exe"]), "45.9.9.9", 443).expect("held");
+        assert_eq!(anc, "app.exe");
+        assert_eq!(v.action, "block");
+        assert!(v.reason.contains("inherited from app.exe"), "{}", v.reason);
+        assert!(e.check_inherited("powershell.exe", &chain(&["app.exe"]), "1.2.3.4", 443).is_none(), "the parent's allowlist applies");
+        // Grandchild (cmd → curl), up to INHERIT_DEPTH levels; not beyond.
+        assert!(e.check_inherited("curl.exe", &chain(&["cmd.exe", "app.exe"]), "45.9.9.9", 443).is_some());
+        assert!(e.check_inherited("curl.exe", &chain(&["cmd.exe", "cmd.exe", "cmd.exe", "app.exe"]), "45.9.9.9", 443).is_some(), "nested shells don't escape");
+        assert!(e.check_inherited("curl.exe", &chain(&["a.exe", "b.exe", "c.exe", "d.exe", "e.exe", "f.exe", "app.exe"]), "45.9.9.9", 443).is_none());
+        // A process of the same name as its parent isn't "a child".
+        assert!(e.check_inherited("app.exe", &chain(&["app.exe"]), "45.9.9.9", 443).is_none());
+        // Freed children go free, persisted; held again with the same switch.
+        assert!(e.set_children_free("APP.exe", true));
+        assert!(e.check_inherited("powershell.exe", &chain(&["app.exe"]), "45.9.9.9", 443).is_none());
+        let again = ProcessPolicyEngine::new(&e.path);
+        assert!(again.get("app.exe").unwrap().children_free, "survives a restart");
+        assert!(e.set_children_free("app.exe", false));
+        assert!(e.check_inherited("powershell.exe", &chain(&["app.exe"]), "45.9.9.9", 443).is_some());
+        // A Monitor policy with an empty allowlist allows anything — children too.
+        let m = engine("inherit_mon", r#"{"policies":{"tool.exe":{}}}"#);
+        assert!(m.check_inherited("child.exe", &chain(&["tool.exe"]), "45.9.9.9", 443).is_none());
+    }
+
+    /// BATCH4 second audit #21: every policied ancestor counts, not only the
+    /// nearest, and the strictest violation wins.
+    #[test]
+    fn every_policied_ancestor_counts_and_the_strictest_wins() {
+        let e = engine("inherit_all", r#"{"policies":{
+            "app.exe":{"allowed_cidrs":["1.2.3.4/32"],"mode":"enforce"},
+            "helper.exe":{"allowed_cidrs":["9.9.9.0/24"],"children":"free"},
+            "cmd.exe":{},
+            "mon.exe":{"allowed_cidrs":["5.5.5.5/32"],"action":"alert"}}}"#);
+        let chain = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // helper frees its children from ITS policy; app.exe above still holds them.
+        let (anc, v) = e.check_inherited("curl.exe", &chain(&["helper.exe", "app.exe"]), "45.9.9.9", 443).expect("app.exe holds it");
+        assert_eq!((anc.as_str(), v.action.as_str()), ("app.exe", "block"));
+        // A child with its own allow-anything Monitor policy is still held to the Enforce parent.
+        let (anc, _) = e.check_inherited("cmd.exe", &chain(&["app.exe"]), "45.9.9.9", 443).expect("held");
+        assert_eq!(anc, "app.exe");
+        // A nearer Monitor alert does not hide a farther Enforce block.
+        let (anc, v) = e.check_inherited("curl.exe", &chain(&["mon.exe", "app.exe"]), "45.9.9.9", 443).expect("held");
+        assert_eq!((anc.as_str(), v.action.as_str()), ("app.exe", "block"));
+        // Allowed by every ancestor that holds it: no violation.
+        assert!(e.check_inherited("curl.exe", &chain(&["helper.exe", "app.exe"]), "1.2.3.4", 443).is_none());
+    }
+
+    /// Round 2, N4: an Enforce policy on explorer/svchost/userinit holds that
+    /// process only — what it starts is never held to it.
+    #[test]
+    fn shell_and_windows_processes_never_pass_a_policy_down() {
+        let e = engine("inherit_shell", r#"{"policies":{
+            "explorer.exe":{"allowed_cidrs":["1.2.3.4/32"],"mode":"enforce"},
+            "svchost.exe":{"mode":"enforce"},
+            "userinit.exe":{"mode":"enforce"},
+            "app.exe":{"allowed_cidrs":["1.2.3.4/32"],"mode":"enforce"}}}"#);
+        let chain = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for parent in ["explorer.exe", "Explorer.EXE", "svchost.exe", "userinit.exe"] {
+            assert!(e.check_inherited("chrome.exe", &chain(&[parent]), "45.9.9.9", 443).is_none(), "{parent}");
+        }
+        assert!(e.check("explorer.exe", "45.9.9.9", 443).is_some(), "explorer itself is still held");
+        // A real parent below explorer still passes its policy down.
+        let (anc, _) = e.check_inherited("curl.exe", &chain(&["app.exe", "explorer.exe", "userinit.exe"]), "45.9.9.9", 443).expect("app.exe");
+        assert_eq!(anc, "app.exe");
+        assert!(!passes_to_children("sihost.exe") && !passes_to_children("wininit.exe") && !passes_to_children("services.exe"));
+        assert!(passes_to_children("app.exe"));
     }
 
     #[test]

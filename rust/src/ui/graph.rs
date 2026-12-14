@@ -139,6 +139,11 @@ impl GraphLayout {
             home.vel = Vec2::ZERO;
         }
         self.clamp_outliers(pinned);
+        // Measured after the clamp: a node held on the boundary is pushed out
+        // and reeled back every frame, and its push used to count as motion,
+        // so a layout with one busy hub never came to rest (the tab repainted
+        // 30 times a second for as long as it was open).
+        self.energy = self.nodes.values().map(|n| n.vel.length_sq()).sum();
     }
 
     /// Median-distance outlier clamp: pull any node sitting further than

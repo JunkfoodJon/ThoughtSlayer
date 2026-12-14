@@ -75,7 +75,8 @@ fn shape(tag: &str, process: &str, publisher: &str) -> String {
 impl Tuning {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join("tuning.json");
-        let file = match fs::read_to_string(&path) {
+        // `read_store`: missing = fresh start; there but unreadable = moved aside.
+        let file = match crate::utils::fsx::read_store(&path).ok_or(()) {
             Ok(t) => match serde_json::from_str::<TuningFile>(&t) {
                 Ok(f) => f,
                 Err(_) => { let _ = crate::utils::fsx::quarantine(&path); TuningFile::default() }
@@ -87,9 +88,19 @@ impl Tuning {
 
     pub fn rules(&self) -> &[TuneRule] { &self.file.rules }
 
+    /// Detections no rule may silence. They fire only on what no legitimate
+    /// program does — code running from no file inside another process, a
+    /// decoy touched — so a match *is* the hijack, whoever signed the process
+    /// it happened in. A rule keyed on that process would hide its next one.
+    pub const NEVER_TUNED: &'static [&'static str] = &["GHOST-THREAD", "CANARY"];
+
+    pub fn tunable(tag: &str) -> bool {
+        !Self::NEVER_TUNED.iter().any(|t| t.eq_ignore_ascii_case(tag.trim()))
+    }
+
     /// Count one "reviewed — dismiss" of this shape.
     pub fn note_dismiss(&mut self, tag: &str, process: &str, publisher: &str) {
-        if tag.is_empty() || process.trim().is_empty() { return; }
+        if tag.is_empty() || process.trim().is_empty() || !Self::tunable(tag) { return; }
         if self.file.counts.len() >= MAX_SHAPES && !self.file.counts.contains_key(&shape(tag, process, publisher)) { return; }
         *self.file.counts.entry(shape(tag, process, publisher)).or_insert(0) += 1;
         self.dirty = true;
@@ -110,7 +121,9 @@ impl Tuning {
         v
     }
 
+    /// Adds a rule (0 = refused: the detection can't be silenced, see `tunable`).
     pub fn add_rule(&mut self, tag: &str, process: &str, publisher: &str, now: f64) -> u64 {
+        if !Self::tunable(tag) { return 0; }
         let s = shape(tag, process, publisher);
         if let Some(r) = self.file.rules.iter().find(|r| shape(&r.tag, &r.process, &r.publisher) == s) { return r.id; }
         if self.file.rules.len() >= MAX_RULES { self.file.rules.remove(0); }
@@ -133,6 +146,7 @@ impl Tuning {
 
     /// Does a live rule silence this alert? Counts the hit.
     pub fn suppresses(&mut self, tag: &str, process: &str, publisher: &str, now: f64) -> bool {
+        if !Self::tunable(tag) { return false; } // even a rule stored before this changed
         let s = shape(tag, process, publisher);
         match self.file.rules.iter_mut().find(|r| now < r.expires && shape(&r.tag, &r.process, &r.publisher) == s) {
             Some(r) => { r.hits = r.hits.saturating_add(1); self.dirty = true; true }
@@ -189,6 +203,16 @@ mod tests {
         t.prune(DEFAULT_DAYS * 86_400.0 + 1.0);
         assert!(t.rules().is_empty());
         assert_eq!(t.remove(id), None);
+    }
+
+    #[test]
+    fn hijack_detections_can_never_be_silenced() {
+        let mut t = Tuning::mem();
+        assert_eq!(t.add_rule("GHOST-THREAD", "svchost.exe", "Microsoft Windows", 0.0), 0, "refused");
+        assert!(!t.suppresses("ghost-thread", "svchost.exe", "Microsoft Windows", 1.0));
+        for _ in 0..5 { t.note_dismiss("CANARY", "x.exe", ""); }
+        assert!(t.suggestions().is_empty(), "never suggested either");
+        assert!(Tuning::tunable("REMOTE-CONTROL"));
     }
 
     #[test]

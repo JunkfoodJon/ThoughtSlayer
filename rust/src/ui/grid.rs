@@ -88,7 +88,7 @@ pub struct DataGrid<'a> {
 
 impl<'a> DataGrid<'a> {
     pub fn new(id_source: impl std::hash::Hash, cols: &'a [GridColumn]) -> Self {
-        Self { id: egui::Id::new(id_source), cols, sort: None, header_h: 24.0, scroll_to: None }
+        Self { id: egui::Id::new(id_source), cols, sort: None, header_h: 26.0, scroll_to: None }
     }
 
     /// Show a ▲/▼ marker on column `col`.
@@ -147,9 +147,9 @@ impl<'a> DataGrid<'a> {
         let (hrect, _) = ui.allocate_exact_size(egui::vec2(avail_w, self.header_h), egui::Sense::hover());
         {
             let p = ui.painter_at(hrect);
-            p.rect_filled(hrect, 0.0, egui::Color32::from_rgb(12, 11, 7));
+            p.rect_filled(hrect, 0.0, theme::COLOR_BG);
             p.hline(hrect.x_range(), hrect.bottom() - 0.5,
-                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(70, 62, 34)));
+                egui::Stroke::new(1.0_f32, theme::COLOR_HAIR));
             for (i, col) in self.cols.iter().enumerate() {
                 let (x0, x1) = xs[i];
                 let cell = egui::Rect::from_x_y_ranges(
@@ -157,21 +157,27 @@ impl<'a> DataGrid<'a> {
                 let vis = cell.intersect(hrect);
                 if vis.width() <= 1.0 { continue; }
                 let resp = ui.interact(vis, self.id.with(("hdr", i)), egui::Sense::click());
-                let sorted = self.sort.map_or(false, |(c, _)| c == i);
                 if resp.hovered() {
-                    p.rect_filled(vis, 0.0, egui::Color32::from_rgb(22, 20, 12));
+                    p.rect_filled(vis, 0.0, theme::COLOR_PANEL_2);
                 }
-                let col_c = if sorted { theme::COLOR_GOLD_BRIGHT }
-                            else if resp.hovered() { theme::COLOR_TEXT }
-                            else { egui::Color32::from_rgb(150, 138, 96) };
-                let mut title = col.title.to_uppercase();
-                if let Some((c, asc)) = self.sort {
-                    if c == i { title.push_str(if asc { " \u{25B2}" } else { " \u{25BC}" }); }
-                }
-                cell_text(&p, cell, &title, col_c, theme::FS_SM, col.right, true);
-                if i > 0 {
-                    p.vline(cell.left(), cell.y_range().shrink(6.0),
-                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(34, 31, 20)));
+                // Board C: every heading dim; the sorted one carries its arrow.
+                let col_c = if resp.hovered() { theme::COLOR_TEXT } else { theme::COLOR_TEXT_DIM };
+                let title = col.title.to_uppercase();
+                let arrow = self.sort.filter(|(c, _)| *c == i).map(|(_, asc)| asc);
+                // Letter-spaced, uppercase, medium weight; a small drawn
+                // triangle after it on the sorted column.
+                let aw = if arrow.is_some() { 12.0 } else { 0.0 };
+                let g = theme::spaced(&p, &title, theme::strong(theme::FS_XS - 0.5), col_c, 0.7);
+                let max_w = (cell.width() - CELL_PAD * 2.0 - aw).max(4.0);
+                let g = if g.size().x > max_w { elided(&p, &title, col_c, theme::FS_XS - 0.5, max_w) } else { g };
+                let x = if col.right { cell.right() - CELL_PAD - g.size().x - aw } else { cell.left() + CELL_PAD };
+                let gw = g.size().x;
+                p.galley(egui::pos2(x, cell.center().y - g.size().y / 2.0), g, col_c);
+                if let Some(asc) = arrow {
+                    let c = egui::pos2(x + gw + 8.0, cell.center().y);
+                    let pts = if asc { vec![c + egui::vec2(-3.5, 2.0), c + egui::vec2(3.5, 2.0), c + egui::vec2(0.0, -2.5)] }
+                              else { vec![c + egui::vec2(-3.5, -2.0), c + egui::vec2(3.5, -2.0), c + egui::vec2(0.0, 2.5)] };
+                    p.add(egui::Shape::convex_polygon(pts, col_c, egui::Stroke::NONE));
                 }
                 if resp.clicked() { out.header_clicked = Some(i); }
                 if !col.tip.is_empty() { resp.on_hover_text(col.tip); }
@@ -266,33 +272,36 @@ pub fn elided(painter: &egui::Painter, text: &str, color: egui::Color32, size: f
 /// Returns the pill's right edge so callers can place a follow-on marker.
 pub fn cell_pill(painter: &egui::Painter, cell: egui::Rect, x: f32, text: &str,
                  fg: egui::Color32, bg: egui::Color32) -> f32 {
-    let g = painter.layout_no_wrap(text.to_string(), egui::FontId::monospace(theme::FS_XS), fg);
-    let h = g.size().y + 3.0;
+    let g = theme::spaced(painter, &text.to_uppercase(), theme::strong(theme::FS_XS - 1.0), fg, 0.8);
+    let h = 20.0_f32.min(cell.height() - 4.0);
     let r = egui::Rect::from_min_size(
         egui::pos2(x, cell.center().y - h / 2.0),
-        egui::vec2(g.size().x + 10.0, h));
+        egui::vec2(g.size().x + 14.0, h));
     painter.rect_filled(r, 3.0, bg);
-    painter.galley(egui::pos2(r.left() + 5.0, r.top() + 1.5), g, fg);
+    painter.rect_stroke(r, 3.0, egui::Stroke::new(1.0_f32, fg.gamma_multiply(0.28)));
+    painter.galley(egui::pos2(r.left() + 7.0, r.center().y - g.size().y / 2.0), g, fg);
     r.right()
 }
 
-/// Paint a row's background: base tint, hover lift, selection, a left accent
-/// bar and a hairline bottom rule.
+/// Paint a row's background: base tint, a soft gold hover, selection (gold
+/// wash + a 2 px gold bar at the left edge), and a hairline bottom rule. The
+/// verdict itself is carried by the row's pill (shape + word), so `accent`
+/// only edges FOE rows.
 pub fn row_background(painter: &egui::Painter, ctx: &RowCtx, base: egui::Color32,
                       accent: egui::Color32, selected: bool) {
     let r = ctx.rect;
     let fill = if selected {
         theme::COLOR_SELECTION
     } else if ctx.resp.hovered() {
-        lift(base, 14)
+        lift(base, 9)
     } else {
         base
     };
     painter.rect_filled(r, 0.0, fill);
-    painter.rect_filled(egui::Rect::from_min_size(r.min, egui::vec2(3.0, r.height())), 0.0, accent);
     if selected {
-        painter.rect_stroke(r.shrink(0.5), 0.0,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 104, 50)));
+        painter.rect_filled(egui::Rect::from_min_size(r.min, egui::vec2(2.0, r.height())), 0.0, theme::COLOR_GOLD_BRIGHT);
+    } else if accent.r() > 200 && accent.g() < 100 {
+        painter.rect_filled(egui::Rect::from_min_size(r.min, egui::vec2(2.0, r.height())), 0.0, accent);
     }
     painter.hline(r.x_range(), r.bottom() - 0.5, egui::Stroke::new(1.0_f32, theme::COLOR_RULE));
 }

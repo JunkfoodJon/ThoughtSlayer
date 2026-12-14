@@ -15,6 +15,7 @@
 //! rather than treated as a fresh device.
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -119,6 +120,19 @@ extern "system" {
 struct NeighborRow {
     mac: String,
     ip:  String,
+    /// The interface it was seen on (NET_IFINDEX).
+    if_index: u32,
+}
+
+/// Rows on the user's real network(s): interfaces that lead out through a
+/// router (`netpath::lan_interfaces`). A WSL / Hyper-V internal / Docker
+/// switch gives every VM restart a new MAC, which read as "a new device on
+/// your network". Unknown interfaces (`None`) hide nothing.
+fn on_lan(rows: Vec<NeighborRow>, lan_ifs: Option<&std::collections::HashSet<u32>>) -> Vec<NeighborRow> {
+    match lan_ifs {
+        Some(ifs) => rows.into_iter().filter(|r| ifs.contains(&r.if_index)).collect(),
+        None => rows,
+    }
 }
 
 #[cfg(windows)]
@@ -172,7 +186,7 @@ fn read_neighbor_table() -> Vec<NeighborRow> {
                 }
                 _ => continue,
             };
-            out.push(NeighborRow { mac, ip });
+            out.push(NeighborRow { mac, ip, if_index: row.interface_index });
         }
 
         FreeMibTable(table_ptr);
@@ -224,6 +238,9 @@ pub struct LanMonitor {
     baselined: bool,
     /// Devices learned by the baseline poll, for one calm note (taken once).
     first_learned: Option<usize>,
+    /// The last known interfaces with a router (kept while offline, so a
+    /// Wi-Fi drop doesn't let virtual-switch VMs in as "new devices").
+    lan_ifs: Option<std::collections::HashSet<u32>>,
 }
 
 impl LanMonitor {
@@ -232,14 +249,14 @@ impl LanMonitor {
         let devices = Self::load(&path);
         let baselined = !devices.is_empty();
         Self { path, devices, dirty: false, last_poll: 0.0, neighbors: Vec::new(),
-               baselined, first_learned: None }
+               baselined, first_learned: None, lan_ifs: None }
     }
 
     /// How many devices the baseline poll learned, once (None otherwise).
     pub fn take_first_learned(&mut self) -> Option<usize> { self.first_learned.take() }
 
     fn load(path: &Path) -> HashMap<String, LanDevice> {
-        let Ok(text) = fs::read_to_string(path) else { return HashMap::new() };
+        let Some(text) = crate::utils::fsx::read_store(path) else { return HashMap::new() };
         match serde_json::from_str::<LanStore>(&text) {
             // Drop multicast group "devices" (01:00:5E:…, 33:33:…) recorded
             // before the poller learned to skip them.
@@ -265,7 +282,7 @@ impl LanMonitor {
 
     /// Whether it's time to poll again (call every frame; internally rate-limited).
     pub fn due(&self, now: f64, interval_secs: f64) -> bool {
-        now - self.last_poll >= interval_secs
+        now - self.last_poll >= interval_secs || now < self.last_poll
     }
 
     /// Poll the OS neighbor table, update the roster (first/last-seen, IP,
@@ -274,8 +291,11 @@ impl LanMonitor {
     pub fn poll(&mut self, now: f64) -> Vec<LanDevice> {
         self.last_poll = now;
         let rows = read_neighbor_table();
+        // The roads-out check keeps every row; the roster only the real LAN's.
         self.neighbors = rows.iter().map(|r| (r.ip.clone(), r.mac.clone())).collect();
-        self.absorb(rows, now)
+        if let Some(ifs) = crate::core::netpath::lan_interfaces() { self.lan_ifs = Some(ifs); }
+        let ifs = self.lan_ifs.clone();
+        self.absorb(on_lan(rows, ifs.as_ref()), now)
     }
 
     /// Roster update behind `poll` (split out so it can be tested without
@@ -303,6 +323,18 @@ impl LanMonitor {
                 self.dirty = true;
                 new_devices.push(dev.clone());
             }
+        }
+        // Bounded: a laptop on café or campus Wi-Fi meets thousands of (often
+        // randomized) addresses, and each was kept forever. The longest-unseen
+        // devices you never named or trusted go first.
+        if self.devices.len() > MAX_DEVICES {
+            let mut old: Vec<(String, f64)> = self.devices.iter()
+                .filter(|(_, d)| !d.trusted && d.label.is_empty())
+                .map(|(m, d)| (m.clone(), d.last_seen)).collect();
+            old.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let over = self.devices.len() - MAX_DEVICES;
+            for (mac, _) in old.into_iter().take(over) { self.devices.remove(&mac); }
+            self.dirty = true;
         }
         if baseline {
             self.baselined = true;
@@ -343,6 +375,9 @@ impl LanMonitor {
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────
+
+/// Devices remembered at most (see `absorb`).
+const MAX_DEVICES: usize = 2048;
 
 #[cfg(test)]
 mod tests {
@@ -386,7 +421,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ts_lan_base_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let _ = fs::remove_file(dir.join("lan_devices.json"));
-        let row = |mac: &str, ip: &str| NeighborRow { mac: mac.into(), ip: ip.into() };
+        let row = |mac: &str, ip: &str| NeighborRow { mac: mac.into(), ip: ip.into(), if_index: 7 };
 
         let mut mon = LanMonitor::new(&dir);
         // An empty table (offline at start) is not the baseline yet.
@@ -412,6 +447,19 @@ mod tests {
         assert_eq!(joined.len(), 1);
         assert_eq!(again.take_first_learned(), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A WSL / Hyper-V VM on an internal switch (interface 42, no router) is
+    /// not a device on your network; the real LAN (interface 7) is kept.
+    #[test]
+    fn only_neighbors_on_the_real_network_are_devices() {
+        let row = |mac: &str, ip: &str, i: u32| NeighborRow { mac: mac.into(), ip: ip.into(), if_index: i };
+        let rows = || vec![row("AA:BB:CC:00:00:01", "192.168.1.1", 7), row("00:15:5D:00:00:02", "172.20.0.2", 42)];
+        let lan: std::collections::HashSet<u32> = [7].into_iter().collect();
+        let kept = on_lan(rows(), Some(&lan));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].ip, "192.168.1.1");
+        assert_eq!(on_lan(rows(), None).len(), 2, "adapters unknown: hide nothing");
     }
 
     #[test]

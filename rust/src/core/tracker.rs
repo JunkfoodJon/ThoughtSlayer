@@ -53,6 +53,19 @@ const LOL_BINS: &[&str] = &[
     "pcalua.exe",     "syncappvpublishingserver.exe",
 ];
 
+/// Programs that run whatever script or command they are handed. Signed by
+/// Microsoft or by their project, so the signature says nothing about what
+/// they are doing now: detectors judge their behaviour, never their signature.
+pub const SCRIPT_HOSTS: &[&str] = &[
+    "powershell.exe", "pwsh.exe", "powershell_ise.exe", "cmd.exe", "wscript.exe", "cscript.exe",
+    "mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe", "curl.exe",
+    "wget.exe", "python.exe", "pythonw.exe", "node.exe", "bash.exe", "wsl.exe", "msbuild.exe",
+];
+
+pub fn is_script_host(name: &str) -> bool {
+    SCRIPT_HOSTS.contains(&name.trim().to_ascii_lowercase().as_str())
+}
+
 /// Microsoft network ranges (a curated subset of Microsoft's published ranges,
 /// not exhaustive). They mix Microsoft's own services with **Azure**, where
 /// anyone can rent a server or a storage account — so an address in here says
@@ -159,20 +172,33 @@ const MICROSOFT_CIDRS: &[&str] = &[
     "13.64.0.0/11",  "13.104.0.0/14",  "13.107.0.0/16",
     "20.0.0.0/11",   "20.33.0.0/16",   "20.36.0.0/14",
     "20.40.0.0/13",  "20.48.0.0/12",   "20.64.0.0/10",
-    "20.128.0.0/16", "20.184.0.0/13",  "20.192.0.0/10",
+    "20.184.0.0/13", "20.192.0.0/10",
     "23.96.0.0/13",
+    // AS8075 in both local ASN databases (GeoLite2 2026-03, DB-IP 2026-09);
+    // a 2026-12-14 soak saw Windows' rundll32 reach 48.211.4.16 here.
+    "48.192.0.0/11",
     // Office 365 / Exchange Online
     "40.64.0.0/10",  "40.112.0.0/13",
     "52.96.0.0/12",  "52.112.0.0/14",
     // Azure Europe
     "51.4.0.0/15",   "51.140.0.0/14",
     // Azure Frontdoor / CDN
-    "104.40.0.0/13", "104.146.0.0/15",
+    "104.40.0.0/13",
     // Microsoft traditional ranges
-    "131.107.0.0/16","157.55.0.0/15",  "157.56.0.0/14",
+    "131.107.0.0/16","157.54.0.0/15",  "157.56.0.0/14",
     "168.61.0.0/16", "168.62.0.0/15",
-    // Windows Update Akamai edge
+    // Microsoft AS8068 in both local ASN databases
     "204.79.197.0/24",
+];
+
+/// Microsoft's own AS numbers: each one both local ASN databases (GeoLite2
+/// 2026-03, DB-IP ASN Lite 2026-09) credit to Microsoft. Left out: 30520 and
+/// 6584 (GeoLite2 only) and 59067 (registered as "Microsoft Mobile Alliance
+/// Internet Services", not Microsoft itself). With an ASN database loaded an
+/// address counts as Microsoft's by these OR by `MICROSOFT_CIDRS`; without
+/// one, by the list alone.
+const MICROSOFT_ASNS: &[u32] = &[
+    3598, 5761, 8068, 8069, 8070, 8075, 12076, 17144, 35106, 45139, 46182, 54396, 58862, 63314,
 ];
 
 // ── DNS-over-HTTPS resolver IPs ────────────────────────────────────
@@ -199,6 +225,32 @@ const BROWSER_PROCS: &[&str] = &[
     "torbrowser.exe", "firefox-esr",  "chromium.exe",
 ];
 
+// ── Program trust ──────────────────────────────────────────────────
+
+/// A program you trusted from the MONITOR ("Trust this program"). Its
+/// connections are FRIEND only while the running file is this one: same
+/// path, same signature state, same signer. A moved, swapped or re-signed
+/// file loses the trust until you give it again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrustedProgram {
+    pub name:   String,
+    pub path:   String,
+    pub signed: bool,
+    pub signer: String,
+    /// When you trusted it (UNIX seconds).
+    pub at:     f64,
+}
+
+impl TrustedProgram {
+    /// The running file is still the one you trusted.
+    pub fn matches(&self, path: &str, signed: bool, signer: &str) -> bool {
+        self.path.eq_ignore_ascii_case(path) && self.signed == signed && self.signer == signer
+    }
+}
+
+/// Bound on remembered program trusts.
+const MAX_TRUSTED_PROGRAMS: usize = 500;
+
 // ── Persistence format ─────────────────────────────────────────────
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -221,6 +273,9 @@ struct FriendsData {
     /// despite a hit; the conflict comes back when the lists change.
     #[serde(default)]
     contest_ack:      HashMap<String, u64>,
+    /// Programs trusted from the MONITOR, bound to their file and signer.
+    #[serde(default)]
+    trusted_programs: Vec<TrustedProgram>,
 }
 
 // ── Tracker ────────────────────────────────────────────────────────
@@ -235,6 +290,8 @@ pub struct ConnectionTracker {
     manual:           HashMap<String, Classification>,
     marked_at:        HashMap<String, f64>,
     contest_ack:      HashMap<String, u64>,
+    /// name (lower case) → the file and signer you trusted.
+    trusted_programs: HashMap<String, TrustedProgram>,
     /// Pre-parsed Microsoft IP networks (used for LOLBin whitelist checks).
     ms_nets:          Vec<IpNet>,
 
@@ -260,6 +317,7 @@ impl ConnectionTracker {
             manual:           HashMap::new(),
             marked_at:        HashMap::new(),
             contest_ack:      HashMap::new(),
+            trusted_programs: HashMap::new(),
             ms_nets,
             threat_intel:     None,
             process_policy:   None,
@@ -277,6 +335,16 @@ impl ConnectionTracker {
             Err(_) => return false,
         };
         self.ms_nets.iter().any(|net| net.contains(&addr))
+    }
+
+    /// Why `ip` counts as Microsoft's ("AS8075", or "Microsoft's address
+    /// list"), or None. `asn_of` reads the ASN database (None without one).
+    /// Microsoft's says "Microsoft's cloud", never "safe": Azure rents to anyone.
+    pub fn microsoft_source(&self, ip: &str, asn_of: &dyn Fn(&str) -> Option<u32>) -> Option<String> {
+        if let Some(n) = asn_of(ip).filter(|n| MICROSOFT_ASNS.contains(n)) {
+            return Some(format!("AS{}", n));
+        }
+        self.is_microsoft_ip(ip).then(|| "Microsoft's address list".to_string())
     }
 
     // ── Classification ─────────────────────────────────────────────
@@ -298,6 +366,13 @@ impl ConnectionTracker {
     /// services from customer content hosted on Microsoft's cloud.
     pub fn classify_ext_host(&self, remote_ip: &str, process_name: &str, remote_port: u16,
                              host: Option<&str>) -> ClassifyResult {
+        self.classify_ext_host_asn(remote_ip, process_name, remote_port, host, &|_| None)
+    }
+
+    /// `classify_ext_host`, with the ASN database (`asn_of`) as a second
+    /// source for "is this Microsoft's?". Asked only for a LOLBin.
+    pub fn classify_ext_host_asn(&self, remote_ip: &str, process_name: &str, remote_port: u16,
+                                 host: Option<&str>, asn_of: &dyn Fn(&str) -> Option<u32>) -> ClassifyResult {
         // Normalize once so all HashSet / Vec lookups use the canonical form.
         // IPv6-mapped v4 addresses (::ffff:x.x.x.x) become plain v4, etc.
         let remote_ip_norm = normalize_ip(remote_ip);
@@ -317,7 +392,7 @@ impl ConnectionTracker {
         // range: Microsoft's ranges include Azure, where anyone can host a
         // payload (a storage account, a VM, a SharePoint share).
         let pname_lower = process_name.to_lowercase();
-        let mut lolbin_pending = false;
+        let mut lolbin_pending: Option<String> = None;
         if LOL_BINS.contains(&pname_lower.as_str()) {
             match lolbin_destination(host) {
                 LolbinDest::Explained(_) => {}
@@ -326,18 +401,18 @@ impl ConnectionTracker {
                         "lolbin: {} fetched from {} \u{2014} {}, where anyone can host files",
                         process_name, host.unwrap_or_default(), what));
                 }
-                LolbinDest::Other if !self.is_microsoft_ip(remote_ip) => {
-                    return ClassifyResult::with_reason(Classification::Foe, match host.filter(|h| !h.is_empty()) {
-                        Some(h) => format!("lolbin: {} outbound to non-Microsoft IP ({})", process_name, h),
-                        None => format!("lolbin: {} outbound to non-Microsoft IP", process_name),
-                    });
-                }
-                LolbinDest::Other => match host.filter(|h| !h.is_empty()) {
-                    Some(h) => return ClassifyResult::with_reason(Classification::Foe, format!(
-                        "lolbin: {} fetched from {} \u{2014} hosted on Microsoft's cloud, not a Microsoft service",
-                        process_name, h)),
+                LolbinDest::Other => match (self.microsoft_source(remote_ip, asn_of), host.filter(|h| !h.is_empty())) {
+                    (None, h) => {
+                        return ClassifyResult::with_reason(Classification::Foe, match h {
+                            Some(h) => format!("lolbin: {} outbound to non-Microsoft IP ({})", process_name, h),
+                            None => format!("lolbin: {} outbound to non-Microsoft IP", process_name),
+                        });
+                    }
+                    (Some(by), Some(h)) => return ClassifyResult::with_reason(Classification::Foe, format!(
+                        "lolbin: {} fetched from {} \u{2014} hosted on Microsoft's cloud ({}), not a Microsoft service",
+                        process_name, h, by)),
                     // No name yet: decided once the lookup has arrived.
-                    None => lolbin_pending = true,
+                    (Some(by), None) => lolbin_pending = Some(by),
                 },
             }
         }
@@ -441,14 +516,15 @@ impl ConnectionTracker {
         // Trusted *by name* — tagged so the caller can hold it to the
         // program's identity (INTELLIGENCE_BATCH2 C3): a name is free to copy,
         // so an unsigned lookalike in Temp must not inherit this trust.
-        if !pname_lower.is_empty() && self.friend_processes.contains(&pname_lower) {
+        if !pname_lower.is_empty()
+            && (self.friend_processes.contains(&pname_lower) || self.trusted_programs.contains_key(&pname_lower)) {
             return ClassifyResult::with_reason(Classification::Friend, FRIEND_PROCESS_REASON);
         }
 
         // 9. Unknown
-        if lolbin_pending {
+        if let Some(by) = lolbin_pending {
             return ClassifyResult::with_reason(Classification::Unknown, format!(
-                "{} {} reached Microsoft's cloud \u{2014} checking which service", LOLBIN_PENDING_PREFIX, process_name));
+                "{} {} reached Microsoft's cloud ({}) \u{2014} checking which service", LOLBIN_PENDING_PREFIX, process_name, by));
         }
         ClassifyResult::new(Classification::Unknown)
     }
@@ -578,6 +654,27 @@ impl ConnectionTracker {
         Some((src, self.marked_at.get(&ip).copied()))
     }
 
+    /// Every address you marked FRIEND that a current threat list names
+    /// (and you haven't chosen to keep trusting for these lists): (ip, list).
+    pub fn contested_friends(&self) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = self.manual.iter()
+            .filter(|(_, c)| **c == Classification::Friend)
+            .filter_map(|(ip, _)| self.contest(ip).map(|(src, _)| (ip.clone(), src)))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// A token that changes when your FRIEND marks change (no allocation).
+    pub fn friend_marks_token(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        self.manual.iter().filter(|(_, c)| **c == Classification::Friend).fold(0u64, |acc, (ip, _)| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            ip.hash(&mut h);
+            acc ^ h.finish()
+        }) ^ (self.contest_ack.len() as u64).rotate_left(48)
+    }
+
     /// Keep trusting `ip` despite the current lists (asked again when they change).
     pub fn keep_trusting(&mut self, ip: &str) {
         let ip = normalize_ip(ip);
@@ -586,11 +683,51 @@ impl ConnectionTracker {
         self.save();
     }
 
+    /// Undo `keep_trusting`: the conflict is shown again.
+    pub fn unkeep_trusting(&mut self, ip: &str) {
+        if self.contest_ack.remove(&normalize_ip(ip)).is_some() { self.save(); }
+    }
+
     /// `name` is on the trusted-programs list (by name only — the caller
     /// checks the identity).
     pub fn is_friend_process(&self, name: &str) -> bool {
         let n = name.trim().to_lowercase();
         !n.is_empty() && self.friend_processes.contains(&n)
+    }
+
+    /// The file and signer you trusted for this program, if you did.
+    pub fn program_trust(&self, name: &str) -> Option<&TrustedProgram> {
+        self.trusted_programs.get(&name.trim().to_lowercase())
+    }
+
+    /// Every program you trusted from the MONITOR.
+    pub fn trusted_programs(&self) -> impl Iterator<Item = &TrustedProgram> {
+        self.trusted_programs.values()
+    }
+
+    /// Trust a program while its file and signer stay as they are now.
+    /// Returns the trust it replaced (for undo).
+    pub fn trust_program(&mut self, t: TrustedProgram) -> Option<TrustedProgram> {
+        let key = t.name.trim().to_lowercase();
+        if key.is_empty() { return None; }
+        let prev = self.trusted_programs.insert(key.clone(), t);
+        if self.trusted_programs.len() > MAX_TRUSTED_PROGRAMS {
+            // Drop the oldest trust (never the one just given).
+            if let Some(k) = self.trusted_programs.iter().filter(|(k, _)| **k != key)
+                .min_by(|a, b| a.1.at.partial_cmp(&b.1.at).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(k, _)| k.clone()) {
+                self.trusted_programs.remove(&k);
+            }
+        }
+        self.save();
+        prev
+    }
+
+    /// Stop trusting a program. Returns what was removed (for undo).
+    pub fn untrust_program(&mut self, name: &str) -> Option<TrustedProgram> {
+        let prev = self.trusted_programs.remove(&name.trim().to_lowercase());
+        if prev.is_some() { self.save(); }
+        prev
     }
 
     pub fn friend_count(&self) -> usize { self.friend_ips.len() }
@@ -607,8 +744,16 @@ impl ConnectionTracker {
     fn load(&mut self) {
         let content = match fs::read_to_string(&self.data_path) {
             Ok(c) => c,
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.save();
+                return;
+            }
+            Err(e) => {
+                // It exists but can't be read as text (saved as UTF-16 by an
+                // editor, say). Writing a fresh file here wiped every mark:
+                // move it aside instead, as an unparsable one is.
+                let bad = crate::utils::fsx::quarantine(&self.data_path);
+                log::warn!("friends.json unreadable ({e}); preserved as {:?}", bad);
                 return;
             }
         };
@@ -638,6 +783,9 @@ impl ConnectionTracker {
         for ip in &self.foe_ips { self.manual.insert(ip.clone(), Classification::Foe); }
         self.marked_at = data.marked_at.into_iter().map(|(k, v)| (normalize_ip(&k), v)).collect();
         self.contest_ack = data.contest_ack.into_iter().map(|(k, v)| (normalize_ip(&k), v)).collect();
+        self.trusted_programs = data.trusted_programs.into_iter()
+            .filter(|t| !t.name.trim().is_empty())
+            .map(|t| (t.name.trim().to_lowercase(), t)).collect();
     }
 
     fn save(&self) {
@@ -652,6 +800,7 @@ impl ConnectionTracker {
             foe_cidrs:        self.foe_cidrs.clone(),
             marked_at:        self.marked_at.clone(),
             contest_ack:      self.contest_ack.clone(),
+            trusted_programs: self.trusted_programs.values().cloned().collect(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&data) {
             let _ = crate::utils::fsx::write_atomic(&self.data_path, json);
@@ -687,6 +836,12 @@ mod tests {
         t.mark_friend("45.33.32.156");
         assert_eq!(t.classify("45.33.32.156", "app.exe", 443), Classification::Friend, "your mark still wins");
         let (src, at) = t.contest("45.33.32.156").expect("contested");
+        // The app's toast check sees it, and a mark change moves the token.
+        let tok = t.friend_marks_token();
+        assert_eq!(t.contested_friends().iter().map(|(ip, _)| ip.as_str()).collect::<Vec<_>>(), vec!["45.33.32.156"]);
+        t.mark_friend("1.1.1.1");
+        assert_ne!(t.friend_marks_token(), tok, "a new FRIEND mark is re-checked");
+        assert_eq!(t.contested_friends().len(), 1, "only listed ones are contested");
         assert!(!src.is_empty() && at.is_some(), "names the list and when you marked it");
         t.keep_trusting("45.33.32.156");
         assert!(t.contest("45.33.32.156").is_none(), "acknowledged for these lists");
@@ -725,6 +880,75 @@ mod tests {
         assert_eq!(t.classify("1.2.3.4", "certutil.exe", 80), Classification::Foe);
         // ...but a private/LAN destination is caught earlier as Friend.
         assert_eq!(t.classify("10.0.0.9", "certutil.exe", 80), Classification::Friend);
+    }
+
+    #[test]
+    fn microsoft_48_range_is_judged_by_service() {
+        let t = fresh_tracker("lolbin_48");
+        // The soak's address: Microsoft's, so not "non-Microsoft IP"; it waits for its name.
+        let r = t.classify_ext_host("48.211.4.16", "rundll32.exe", 443, None);
+        assert_eq!(r.classification, Classification::Unknown);
+        assert!(r.reason.starts_with(LOLBIN_PENDING_PREFIX), "{}", r.reason);
+        // Only the /11 both databases agree on: the address just outside is still non-Microsoft.
+        let r = t.classify_ext_host("48.224.0.1", "rundll32.exe", 443, None);
+        assert_eq!(r.classification, Classification::Foe);
+        assert!(r.reason.contains("non-Microsoft IP"), "{}", r.reason);
+    }
+
+    #[test]
+    fn the_microsoft_list_is_well_formed_and_still_microsofts() {
+        // Every entry parses and starts on its own boundary (157.55.0.0/15 once didn't).
+        for c in MICROSOFT_CIDRS {
+            let n: IpNet = c.parse().unwrap_or_else(|_| panic!("{c} doesn't parse"));
+            assert_eq!(n, n.trunc(), "{c} has host bits set");
+        }
+        // And the ASN database still credits each one, start / middle / end, to Microsoft.
+        let g = crate::core::geo::GeoLocator::new(std::path::Path::new("data"));
+        if !g.has_asn_database() { return; } // no ASN database in this checkout
+        for c in MICROSOFT_CIDRS {
+            let n: IpNet = c.parse().unwrap();
+            let IpNet::V4(v4) = n else { continue };
+            let (lo, hi) = (u32::from(v4.network()), u32::from(v4.broadcast()));
+            for a in [lo + 1, lo + (hi - lo) / 2, hi - 1] {
+                let ip = std::net::Ipv4Addr::from(a).to_string();
+                let asn = g.asn_number(&ip);
+                assert!(asn.map_or(false, |x| MICROSOFT_ASNS.contains(&x)), "{c}: {ip} is {asn:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn microsoft_is_the_asn_database_or_the_list() {
+        let t = fresh_tracker("lolbin_asn");
+        let ms = |_: &str| Some(8075);
+        let google = |_: &str| Some(15169);
+        let none = |_: &str| None;
+        let mobile = |_: &str| Some(59067);
+        // Outside the list, but the database says Microsoft: waits for the name, and says why.
+        let r = t.classify_ext_host_asn("48.160.0.1", "rundll32.exe", 443, None, &ms);
+        assert_eq!(r.classification, Classification::Unknown);
+        assert!(r.reason.starts_with(LOLBIN_PENDING_PREFIX) && r.reason.contains("(AS8075)"), "{}", r.reason);
+        // Outside the list and someone else's AS, or no database: non-Microsoft, FOE now.
+        for asn_of in [&google as &dyn Fn(&str) -> Option<u32>, &none, &mobile] {
+            let r = t.classify_ext_host_asn("48.160.0.1", "rundll32.exe", 443, None, asn_of);
+            assert_eq!(r.classification, Classification::Foe);
+            assert!(r.reason.contains("non-Microsoft IP"), "{}", r.reason);
+        }
+        // On the list with no database: the list alone still counts, and is named.
+        let r = t.classify_ext_host_asn("20.60.1.1", "rundll32.exe", 443, None, &none);
+        assert!(r.reason.starts_with(LOLBIN_PENDING_PREFIX) && r.reason.contains("(Microsoft's address list)"), "{}", r.reason);
+        // On the list, database says otherwise: either source is enough.
+        let r = t.classify_ext_host_asn("20.60.1.1", "rundll32.exe", 443, None, &google);
+        assert!(r.reason.starts_with(LOLBIN_PENDING_PREFIX), "{}", r.reason);
+        // Microsoft's never means safe: a third-party name on its cloud is FOE, with the source.
+        let r = t.classify_ext_host_asn("48.160.0.1", "rundll32.exe", 443, Some("cdn.example.org"), &ms);
+        assert_eq!(r.classification, Classification::Foe);
+        assert!(r.reason.contains("hosted on Microsoft's cloud (AS8075)"), "{}", r.reason);
+        // The database is asked only for a LOLBin.
+        let asked = std::cell::Cell::new(0);
+        let count = |_: &str| { asked.set(asked.get() + 1); Some(8075) };
+        let _ = t.classify_ext_host_asn("48.160.0.1", "chrome.exe", 443, None, &count);
+        assert_eq!(asked.get(), 0);
     }
 
     #[test]
@@ -805,5 +1029,26 @@ mod tests {
         let chain = vec!["winword.exe".to_string()];
         let r = t.check_process_integrity("powershell.exe", true, &chain);
         assert!(matches!(r, Some(cr) if cr.classification == Classification::Foe));
+    }
+
+    #[test]
+    fn a_trusted_program_is_bound_to_its_file_and_signer() {
+        let mut t = fresh_tracker("progtrust");
+        let tp = TrustedProgram { name: "Pwsh.exe".into(), path: r"C:\Program Files\PowerShell\7\pwsh.exe".into(),
+                                  signed: true, signer: "Microsoft Corporation".into(), at: 1.0 };
+        assert!(t.trust_program(tp.clone()).is_none());
+        let cr = t.classify_ext("52.1.2.3", "pwsh.exe", 443);
+        assert_eq!(cr.classification, Classification::Friend);
+        assert_eq!(cr.reason, FRIEND_PROCESS_REASON, "tagged so the caller checks the file");
+        let got = t.program_trust("PWSH.EXE").expect("found by any case");
+        assert!(got.matches(r"c:\program files\powershell\7\pwsh.exe", true, "Microsoft Corporation"));
+        assert!(!got.matches(r"C:\Users\x\Downloads\pwsh.exe", true, "Microsoft Corporation"), "moved file");
+        assert!(!got.matches(&tp.path, false, ""), "now unsigned");
+        assert!(!got.matches(&tp.path, true, "Someone Else"), "re-signed");
+        // Persisted across a restart.
+        let t2 = ConnectionTracker::new(t.data_path.parent().unwrap());
+        assert!(t2.program_trust("pwsh.exe").is_some());
+        assert_eq!(t.untrust_program("pwsh.exe").map(|p| p.signer), Some("Microsoft Corporation".into()));
+        assert_eq!(t.classify("52.1.2.3", "pwsh.exe", 443), Classification::Unknown);
     }
 }

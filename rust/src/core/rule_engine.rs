@@ -238,17 +238,15 @@ impl RuleEngine {
 
 // ── Built-in default rules ─────────────────────────────────────────
 
+// Two rules that used to be here are gone (2026-11-16), because both fired on
+// ordinary use: "svchost.exe: 10 connections in 10 s" (Windows Update does
+// that, and every svchost instance is pooled under the one name) and "any
+// program reaching 5 countries in 60 s" (a browser does that all day). The
+// learned per-program baselines (BASELINE, ANOMALY) cover the same ground
+// with each program's own normal. They can still be written by hand in
+// behavior_rules.json: metric "conn_rate" / "country_diversity".
 fn default_rules() -> Vec<BehaviorRule> {
     vec![
-        BehaviorRule {
-            id:          "svchost_burst".to_string(),
-            process:     "svchost.exe".to_string(),
-            metric:      "conn_rate".to_string(),
-            threshold:   10.0,
-            window_secs: 10.0,
-            action:      "alert".to_string(),
-            description: "svchost.exe connection burst".to_string(),
-        },
         BehaviorRule {
             id:          "powershell_rate".to_string(),
             process:     "powershell.exe".to_string(),
@@ -267,15 +265,6 @@ fn default_rules() -> Vec<BehaviorRule> {
             action:      "alert".to_string(),
             description: "cmd.exe unexpected connections".to_string(),
         },
-        BehaviorRule {
-            id:          "multi_country".to_string(),
-            process:     "*".to_string(),
-            metric:      "country_diversity".to_string(),
-            threshold:   5.0,
-            window_secs: 60.0,
-            action:      "alert".to_string(),
-            description: "Process contacting many countries".to_string(),
-        },
     ]
 }
 
@@ -285,12 +274,33 @@ fn default_rules() -> Vec<BehaviorRule> {
 mod tests {
     use super::*;
 
-    /// Engine with the built-in default rules (no rules file in the dir).
+    /// Engine with the built-in default rules (no rules file in the dir),
+    /// plus the country-diversity rule as a user would write it in
+    /// behavior_rules.json (it is no longer a built-in default).
     fn engine(tag: &str) -> RuleEngine {
         let dir = std::env::temp_dir().join(format!("ts_rules_{tag}_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::remove_file(dir.join("behavior_rules.json"));
-        RuleEngine::new(&dir)
+        let mut e = RuleEngine::new(&dir);
+        e.rules.push(BehaviorRule {
+            id:          "multi_country".to_string(),
+            process:     "*".to_string(),
+            metric:      "country_diversity".to_string(),
+            threshold:   5.0,
+            window_secs: 60.0,
+            action:      "alert".to_string(),
+            description: "Process contacting many countries".to_string(),
+        });
+        e
+    }
+
+    #[test]
+    fn the_defaults_do_not_fire_on_ordinary_use() {
+        // A browser reaches five countries in a minute, and Windows Update
+        // makes svchost bursts: neither is a built-in rule any more.
+        let ids: Vec<String> = default_rules().into_iter().map(|r| r.id).collect();
+        assert!(!ids.iter().any(|i| i == "multi_country" || i == "svchost_burst"), "{ids:?}");
+        assert!(ids.iter().any(|i| i == "powershell_rate") && ids.iter().any(|i| i == "cmd_rate"));
     }
 
     const COUNTRIES: [&str; 6] = ["US", "DE", "RU", "CN", "BR", "SC"];

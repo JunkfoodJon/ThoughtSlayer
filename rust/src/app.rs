@@ -61,8 +61,8 @@ use crate::core::field_guide::{self, Place};
 use crate::ui::alerts::{AlertAction, AlertPanel, AlertTag};
 use crate::ui::action_center::{AcContext, AcRequest, ActionCenterView};
 use crate::ui::field_guide::{FieldGuideView, GuideOutput};
-use crate::ui::connection_table::{ConnectionTable, FilterMode, TableAction};
-use crate::ui::crt::{BootAnimation, BootStats, PhosphorTitleBar, SignalMeter, paint_scanlines, paint_hazard_border};
+use crate::ui::connection_table::{Column, ConnectionTable, FilterMode, GroupBy, TableAction, TableCtx};
+use crate::ui::crt::{BootAnimation, BootStats, BootVerdict, PhosphorTitleBar, paint_scanlines};
 use crate::ui::world_map;
 use crate::ui::graph::{GraphLayout, HOME_ID, MAX_NODES};
 use crate::ui::theme;
@@ -167,7 +167,6 @@ enum BottomTab {
     Alerts,
     Incidents,
     Log,
-    Map,
     Graph,
     Timeline,
     Devices,
@@ -180,7 +179,7 @@ enum BottomTab {
 fn bottom_tab_label(t: BottomTab) -> &'static str {
     match t {
         BottomTab::Alerts => "ALERTS", BottomTab::Incidents => "INCIDENTS", BottomTab::Log => "LOG",
-        BottomTab::Map => "MAP", BottomTab::Graph => "GRAPH", BottomTab::Timeline => "TIMELINE",
+        BottomTab::Graph => "GRAPH", BottomTab::Timeline => "TIMELINE",
         BottomTab::Devices => "DEVICES", BottomTab::Policy => "POLICY",
         BottomTab::Exposure => "EXPOSURE",
     }
@@ -241,7 +240,10 @@ fn relaunch_as_admin() -> Result<(), String> {
     let file = wide(exe.as_os_str());
     let d = wide(dir.as_os_str());
     // Keep the preview harness's screen selection, if any (env is inherited).
-    let r = unsafe { ShellExecuteW(0, op.as_ptr(), file.as_ptr(), std::ptr::null(), d.as_ptr(), 1) };
+    // "--restart": the new copy waits for this one to quit (utils::instance)
+    // instead of treating it as a second launch and giving way to it.
+    let params = wide(std::ffi::OsStr::new("--restart"));
+    let r = unsafe { ShellExecuteW(0, op.as_ptr(), file.as_ptr(), params.as_ptr(), d.as_ptr(), 1) };
     match r {
         x if x > 32 => Ok(()),
         5 => Err("stayed as is \u{2014} the Administrator prompt was declined".into()),
@@ -353,6 +355,9 @@ struct ToastEntry {
     ip:         Option<String>,
     /// Process name extracted from the message (for context menu).
     proc_name:  Option<String>,
+    /// An undo toast: its bold line, and the history record Undo reverses.
+    title:      Option<String>,
+    undo:       Option<u64>,
 }
 
 impl ToastEntry {
@@ -360,23 +365,43 @@ impl ToastEntry {
         let message: String = msg.into();
         let ip        = extract_ipv4_from_msg(&message);
         let proc_name = extract_exe_from_msg(&message);
-        Self { id, message, color, created_at: now, ip, proc_name }
+        Self { id, message, color, created_at: now, ip, proc_name, title: None, undo: None }
     }
 
+    /// "ExampleApp.exe is frozen · … · [Undo]" with a 10 s drain (board F).
+    fn undo(id: u64, title: String, sub: String, record: u64, now: f64) -> Self {
+        Self { id, message: sub, color: theme::COLOR_FROZEN, created_at: now, ip: None, proc_name: None,
+               title: Some(title), undo: Some(record) }
+    }
+
+    /// Red news needs you: it stays until answered (calm news fades).
+    fn hot(&self) -> bool {
+        self.color.r() > 200 && self.color.g() < 130 && self.color.b() < 130
+    }
+
+    fn lifetime(&self) -> f64 { if self.undo.is_some() { 10.0 } else if self.hot() { f64::INFINITY } else { 6.0 } }
+
     fn alpha(&self, now: f64) -> f32 {
-        const LIFETIME: f64 = 5.0;
-        const FADE_START: f64 = 3.5;
+        let life = self.lifetime();
+        let fade_start = life - 1.5;
         let age = now - self.created_at;
-        if age >= LIFETIME { return 0.0; }
-        if age >= FADE_START {
-            1.0 - ((age - FADE_START) / (LIFETIME - FADE_START)) as f32
+        if age >= life { return 0.0; }
+        if age >= fade_start {
+            1.0 - ((age - fade_start) / (life - fade_start)) as f32
         } else {
             1.0
         }
     }
 
+    /// 1 → 0 over the toast's life (the drain bar); 1 for news that stays.
+    fn left(&self, now: f64) -> f32 {
+        let life = self.lifetime();
+        if !life.is_finite() { return 1.0; }
+        (1.0 - (now - self.created_at) / life).clamp(0.0, 1.0) as f32
+    }
+
     fn is_expired(&self, now: f64) -> bool {
-        (now - self.created_at) >= 5.0
+        (now - self.created_at) >= self.lifetime()
     }
 }
 
@@ -392,6 +417,8 @@ struct MapMenuState {
     total:     usize,
     /// Distinct endpoints (IPs) in the marker.
     endpoints: usize,
+    /// Those endpoints: opening the menu selects this place.
+    ips:       Vec<String>,
     selected:  usize,
     pos:       egui::Pos2,
 }
@@ -420,6 +447,27 @@ const MAP_MENU_CAP: usize = 500;
 /// or — for an endpoint only in the recent log — one row for it. Ordered most
 /// important first (live, then FOE > UNKNOWN > FRIEND, then IP, process,
 /// port) and capped at `cap`; also returns the uncapped count.
+/// The one process a toast's "Freeze it" may act on: the only one running
+/// under that name, or, when several share it, the only one talking to the
+/// toast's address. Anything else is a guess, and a guess is never frozen.
+/// `cands`: (pid, name, file, remote address) of every process with the name.
+fn freeze_target(cands: &[(u32, String, String, String)], ip: Option<&str>) -> Option<(u32, String, String)> {
+    fn only<'a>(mut it: impl Iterator<Item = &'a (u32, String, String, String)>) -> Option<(u32, String, String)> {
+        let first = it.next()?;
+        it.all(|c| c.0 == first.0).then(|| (first.0, first.1.clone(), first.2.clone()))
+    }
+    only(cands.iter()).or_else(|| { let ip = ip?; only(cands.iter().filter(|c| c.3 == ip)) })
+}
+
+/// A download that may replace a threat list on disk: it has content and is
+/// not a web page (an error or sign-in page served with "200 OK"). A feed
+/// that is legitimately short, or only comments today, still counts: some
+/// of these lists are nearly empty by design, and one is JSON.
+fn feed_looks_usable(text: &str) -> bool {
+    let t = text.trim_start_matches('\u{feff}').trim_start();
+    !t.is_empty() && !t.starts_with('<')
+}
+
 fn map_menu_entries(nodes: &[&MapNode], records: &[ConnectionRecord], cap: usize) -> (Vec<MapMenuEntry>, usize) {
     let mut by_ip: HashMap<&str, Vec<&ConnectionRecord>> = HashMap::new();
     for r in records {
@@ -526,6 +574,17 @@ struct RemoteBanner {
     note:      Option<(String, bool)>,
 }
 
+/// I-1: a browser's paste trap, waiting under the title bar.
+#[derive(Clone)]
+struct PasteBanner {
+    does:     &'static str,
+    name:     String,
+    /// Identifies the text, so clearing never wipes something copied since.
+    hash:     u64,
+    shown_at: f64,
+    note:     Option<(String, bool)>,
+}
+
 /// P3: a clipboard swap waiting for you (a banner under the title bar).
 struct ClipBanner {
     kind:       &'static str,
@@ -539,6 +598,97 @@ struct ClipBanner {
     publisher:  String,
     shown_at:   f64,
     note:       Option<(String, bool)>,
+}
+
+/// Inherited-policy violations already told (BATCH4 I-2, Calm). With no
+/// lasting rule, a child that retries reconnects again and again — or its
+/// parent starts a new child for each try. The first per (policied ancestor,
+/// program, address) gets the alert, the toast, the klaxon and the signal;
+/// later ones are cut quietly and counted on that one alert. Keyed by name,
+/// not pid, so a new pid per try (or a reused pid) is no new "first". Bounded.
+#[derive(Default)]
+struct InheritedTold {
+    by: HashMap<ToldKey, Told>,
+}
+
+/// (policied ancestor, program, address), names in lower case.
+type ToldKey = (String, String, String);
+
+fn told_key(ancestor: &str, program: &str, ip: &str) -> ToldKey {
+    (ancestor.to_ascii_lowercase(), program.to_ascii_lowercase(), crate::utils::net::normalize_ip(ip))
+}
+
+#[derive(Debug, Clone)]
+struct Told {
+    alert: Option<u64>,
+    text:  String,
+    /// It was a cut (an Enforce block), so the count says how many were cut.
+    cuts:  bool,
+    again: u32,
+    cut:   u32,
+    last:  f64,
+}
+
+impl InheritedTold {
+    const MAX: usize = 512;
+
+    fn told(&self, key: &ToldKey) -> bool { self.by.contains_key(key) }
+
+    fn first(&mut self, key: ToldKey, alert: Option<u64>, text: String, cuts: bool, now: f64) {
+        if self.by.len() >= Self::MAX {
+            if let Some(k) = self.by.iter().min_by(|a, b| a.1.last.total_cmp(&b.1.last)).map(|(k, _)| k.clone()) {
+                self.by.remove(&k);
+            }
+        }
+        self.by.insert(key, Told { alert, text, cuts, again: 0, cut: 0, last: now });
+    }
+
+    /// Another one for the same key: counted. `cut` is whether this one was
+    /// cut (None: not a cut). Returns the alert to re-word.
+    fn again(&mut self, key: &ToldKey, cut: Option<bool>, now: f64) -> Option<(u64, String)> {
+        let t = self.by.get_mut(key)?;
+        t.again += 1;
+        if cut == Some(true) { t.cut += 1; }
+        t.last = now;
+        let tries = if t.again == 1 { "try" } else { "tries" };
+        let tail = if t.cuts { format!(" \u{00B7} {} more {} since, {} cut", t.again, tries, t.cut) }
+                   else { format!(" \u{00B7} {} more {} since", t.again, tries) };
+        Some((t.alert?, format!("{}{}", t.text, tail)))
+    }
+}
+
+/// The alert and toast for an inherited cut (I-2): "CUT" only when the kick
+/// worked; otherwise that it couldn't be cut, and why (Truth).
+fn inherited_cut_words(zero_trust: bool, ip: &str, process: &str, kick_ok: bool, kick_msg: &str, reason: &str) -> (String, String) {
+    let kind = if zero_trust { "ZERO-TRUST" } else { "POLICY" };
+    if kick_ok {
+        (format!("\u{1F6AB} {} CUT (inherited): {} ({}) \u{2014} connection cut; no lasting rule for {}, so a retry is cut again ({})",
+            kind, ip, process, process, reason),
+         format!("\u{1F6AB} CUT: {} ({})", ip, process))
+    } else {
+        (format!("\u{26A0} {} (inherited): {} ({}) \u{2014} couldn't cut it: {}; no lasting rule for {} ({})",
+            kind, ip, process, kick_msg, process, reason),
+         format!("\u{26A0} NOT CUT: {} ({}) \u{2014} {}", ip, process, kick_msg))
+    }
+}
+
+/// A ContainTree hold (BATCH4 I-3): a multi-stage incident's processes (and
+/// the processes they start) may reach only the addresses they used before it
+/// began. It makes NO firewall rules: a held connection elsewhere is cut (RST)
+/// while the hold lasts, so nothing outlives it.
+struct Containment {
+    incident: u64,
+    /// The incident's own processes: (pid, start time) — never a name, so a
+    /// browser or editor of the same name elsewhere is untouched.
+    pids:     Vec<(u32, Option<f64>)>,
+    /// Their names, for the words.
+    names:    String,
+    allowed:  std::collections::HashSet<String>,
+    until:    f64,
+    playbook: String,
+    /// Addresses already announced (one line each), and connections cut.
+    told:     std::collections::HashSet<String>,
+    cut:      u32,
 }
 
 /// P5: a new startup entry waiting to be judged (signatures, a connection).
@@ -611,12 +761,29 @@ struct SessionMeta {
     map_center_lon: Option<f32>,
     #[serde(default)]
     map_center_lat: Option<f32>,
-    /// MONITOR grouped by program (None = never chosen → grouped).
+    /// MONITOR grouped by program (None = never chosen → grouped). Kept so
+    /// files from before Group by Remote still load.
     #[serde(default)]
     monitor_grouping: Option<bool>,
+    /// MONITOR grouping: "program" / "remote" / "none".
+    #[serde(default)]
+    monitor_group_by: Option<String>,
+    /// MONITOR columns shown (tags; the required ones are always added).
+    #[serde(default)]
+    monitor_columns: Option<Vec<String>>,
     /// The user's own fold choices per program group (true = folded).
     #[serde(default)]
     monitor_folds: HashMap<String, bool>,
+    /// The window's X, remembered: true = keep watching from the tray,
+    /// false = quit, None = ask each time.
+    #[serde(default)]
+    close_to_tray: Option<bool>,
+    /// The last version that ran (none = the first run on this PC: the dashboard says WAKING UP).
+    #[serde(default)]
+    intro_seen: Option<String>,
+    /// The intro setting: "full" (default) · "short" · "off".
+    #[serde(default)]
+    intro_mode: Option<String>,
 }
 
 // ── Application ────────────────────────────────────────────────────
@@ -639,7 +806,8 @@ pub struct ThoughtSlayerApp {
     table:       ConnectionTable,
     alerts:      AlertPanel,
     boot:        BootAnimation,
-    signal:      SignalMeter,
+    /// ThoughtSlayer's own CPU and memory (status bar).
+    self_usage:  crate::utils::perf::SelfUsage,
     bottom_tab:  BottomTab,
     view:        MainView,
 
@@ -668,12 +836,18 @@ pub struct ThoughtSlayerApp {
 
     // Currently-inspected IP (drives the floating inspect window)
     inspect_target:      Option<(String, String)>, // (ip, process_name)
+    /// The inspected process's command line and start, read once per PID
+    /// shown (one syscall each): (pid, command line, started).
+    inspect_proc:        Option<(u32, Option<String>, Option<f64>)>,
     /// Screen point the inspect window should open next to (the clicked map
     /// cluster / graph node / pointer). Consumed on the frame it is placed.
     inspect_anchor:      Option<egui::Pos2>,
     /// Set by `open_inspect`: place the window at the anchor on the next frame
     /// (afterwards it stays wherever the user drags it).
     inspect_reposition:  bool,
+    /// The view the inspector was opened from when that view can't show it
+    /// (ACTIONS, DASHBOARD, GUIDE): its "Back to …" button returns there.
+    inspect_return:      Option<MainView>,
     map_menu:            Option<MapMenuState>,
     /// GUIDE page state (search, selection).
     guide:               FieldGuideView,
@@ -689,11 +863,22 @@ pub struct ThoughtSlayerApp {
     /// Visual-preview hook (`TS_PREVIEW_VIEW=map:menu`): open the busiest
     /// marker's menu on the first map frame — the harness can't right-click.
     preview_map_menu:    bool,
+    /// map:menu:row=<n> — the preview's menu opens with row n picked.
+    preview_map_row:     Option<usize>,
     /// Visual-preview hook (`map:…:pick`): open the map's PROGRAM picker (U7).
     preview_map_pick:    bool,
     /// Visual-preview hook (`…:case`): write a case file for the busiest
     /// named program once connections exist.
     preview_case:        bool,
+    /// …:case=<program> — the case file is that program's.
+    preview_case_proc:   Option<String>,
+    /// Preview hook `insp-scroll=<px>`: the inspector body scrolled down that far.
+    preview_insp_scroll: Option<f32>,
+    /// Preview hook `away`: nobody at the keyboard until this time (UNIX s),
+    /// then input "returns" — the AWAY summary without a 10-minute wait.
+    preview_away_until:  Option<f64>,
+    /// Preview hook `replay=<minutes ago>`: (when to apply, seconds back).
+    preview_replay:      Option<(f64, f64)>,
     /// Visual-preview hook (`…:remote-started`): answer the sample P1 banner
     /// "I started this" once it arms (the harness can't click).
     preview_remote_started: bool,
@@ -703,6 +888,15 @@ pub struct ThoughtSlayerApp {
     /// Visual-preview hook (`actions:rdns-off`): press TURN LOOKUPS OFF after
     /// 12 s, through the normal action path (the preview's own data copy).
     preview_rdns_off: bool,
+    /// Visual-preview hook (`actions:inspect` / `actions:inspect-gone`): press
+    /// Inspect through the normal action path after 6 s — on a live
+    /// conversation, or on an address with no live connection.
+    preview_inspect: Option<bool>,
+    /// Visual-preview hook (`soak`): append every alert, as it lands, to
+    /// `soak_alerts.tsv` in the preview's own data copy (the id written last).
+    preview_soak: Option<u64>,
+    /// That run's totals (ROUTINE share, NEW TODAY), written beside the alerts.
+    soak_tally: crate::core::soak::Tally,
     /// Visual-preview hook (`actions:freeze`): a harmless `ping` child of the
     /// harness, frozen through the normal action path (pid, frozen yet).
     preview_freeze: Option<(u32, bool)>,
@@ -722,6 +916,33 @@ pub struct ThoughtSlayerApp {
     map_show_exposure:    bool,
     /// 24-hour ghost trails (U6) and their cached texture.
     map_show_trails:      bool,
+    /// MAP header chips: which verdicts the map shows (friends always show).
+    map_show_foe:         bool,
+    /// MAP layers (board D): red pressure round FOE places; your LAN devices round HOME.
+    map_show_pressure:    bool,
+    map_show_lan:         bool,
+    map_show_unk:         bool,
+    map_show_rou:         bool,
+    /// MAP time window: 0 live, 1 the last hour, 2 the last day, 3 the last week.
+    map_window:           u8,
+    /// The replay strip's brush: only places seen in this span (unix s).
+    map_brush:            Option<(f64, f64)>,
+    /// Replay running: unix time it started (the brush sweeps the window).
+    map_replay:           Option<f64>,
+    /// The place or country shown in the rail's SELECTED card.
+    map_sel:              Option<MapSel>,
+    /// One connection picked in the selected place's list; the card follows it.
+    map_pick:             Option<MapPick>,
+    /// C7 loud: (threat lists, FRIEND marks) last checked for conflicts, and
+    /// the (address, list generation) pairs already toasted.
+    contest_key:          (u64, u64),
+    contest_toasted:      std::collections::HashSet<(String, u64)>,
+    /// ContainTree holds in force (BATCH4 I-3), at most 8, and the incidents
+    /// whose hold ended or was lifted (never held again; at most 64).
+    contained:            Vec<Containment>,
+    contain_lifted:       Vec<u64>,
+    /// Inherited-policy violations already told, per (pid, address) (N1).
+    inherited_told:       InheritedTold,
     map_trails:           crate::ui::ghost_trails::GhostLayer,
     /// Program focus (U7): the map shows this program only. Not persisted.
     map_focus:            Option<String>,
@@ -765,31 +986,38 @@ pub struct ThoughtSlayerApp {
     conn_rate_window: VecDeque<f64>,
     // Per-second history of the connection rate for the dashboard sparkline
     // (capped ring; ~2 minutes of trend). Sampled in `update`.
-    rate_history:     VecDeque<f32>,
+    rate_trend:       RateTrend,
+    /// The undoable history record the last `run_action` wrote (undo toasts).
+    last_action_record: Option<u64>,
+    /// Bytes sent off this PC since start (ETW), for "data out".
+    bytes_out_total:  u64,
     last_rate_sample: f64,
 
     // Process timeline: name → (first_seen, last_seen) this session
     proc_timeline:   HashMap<String, (f64, f64)>,
 
     // Pending confirmation for destructive CLEAR action
-    confirm_clear:   bool,
+    /// The dock tab the Clear dialog was opened for (it acts on that one,
+    /// whatever tab is in front when it is confirmed).
+    confirm_clear:   Option<BottomTab>,
 
     // Height of the resizable bottom-tabs panel — self-managed for deterministic
     // behaviour across ALL tabs (egui's built-in panel resize did not persist here).
     bottom_panel_h:  f32,
+    /// MONITOR's bottom dock: a one-line strip (tabs + the latest alert)
+    /// until opened.
+    dock_open:       bool,
     /// LOG tab's own filter box (independent of the connection-table search).
     log_search:      String,
     /// DASHBOARD layout feedback: last frame's natural height of the KPI,
     /// insight and composition rows, and of the whole page minus stretch.
     dash_row_nat:    [f32; 3],
-    dash_nat_total:  f32,
     /// Wall-clock (egui time) cadence timers — replace frame-count modulo
     /// timers, whose period depended on the (now adaptive) frame rate.
     last_tray_tip:       f64,
     /// Bumped whenever `records` change in a way the GRAPH model reflects.
     records_gen:         u64,
     graph_model:         Option<std::rc::Rc<GraphModel>>,
-    last_signal_decay:   f64,
     last_resolver_prune: f64,
 
     // Detection / analysis engines
@@ -797,6 +1025,11 @@ pub struct ThoughtSlayerApp {
     rule_engine:         RuleEngine,              // temporal + statistical rules
     port_baseline:       PortBaselineDetector,    // per-process remote-port baseline
     behavior:            BehaviorAnalyzer,        // UEBA behavioural baseline + anomaly
+    prevalence:          crate::core::prevalence::Prevalence, // how common each network is on this PC
+    away:                crate::core::away::AwayWatch,        // who went online while nobody was at the keyboard
+    beacons:             crate::core::beacon::BeaconWatch,    // check-ins on a clock inside one connection
+    shape:               crate::core::shape::ShapeWatch,      // who spoke first on web ports
+    ghost_seen:          std::collections::HashSet<String>,   // GHOST-THREAD said once per program / tool
     deception:           DeceptionEngine,         // opt-in honeyport tripwires
 
     // Structured security-signal bus — typed detections for correlation / response.
@@ -815,6 +1048,9 @@ pub struct ThoughtSlayerApp {
     /// every rule listing taken after that time, so a rule deleted outside the
     /// app (Defender UI, `netsh advfirewall reset`) re-enables auto-blocking.
     fw_blocked:          HashMap<String, f64>,
+    /// Those of them that end when the app closes (automatic blocks). A block
+    /// you ask for is still made over one.
+    fw_temporary:        std::collections::HashSet<String>,
     /// When the in-flight rule listing was started (for that reconciliation).
     blocked_rules_started: f64,
     /// A forced refresh was requested while one was already running.
@@ -842,6 +1078,8 @@ pub struct ThoughtSlayerApp {
     /// Mark-of-the-Web + creation time per executable path, from the
     /// file-intel worker (INTELLIGENCE_BATCH2 D1). `None` mark = not downloaded.
     motw_cache:          HashMap<String, (Option<Motw>, Option<f64>)>,
+    /// Path → what the file says about itself (from the file-intel worker).
+    version_cache:       HashMap<String, crate::core::process_resolver::VersionInfo>,
     /// Paths whose first public connection has been judged for FRESH-DOWNLOAD.
     download_checked:    std::collections::HashSet<String>,
     /// Detections this session by pid / program: (tag, unix time). A program
@@ -906,10 +1144,55 @@ pub struct ThoughtSlayerApp {
     quit_confirmed:      bool,
     /// Why RESTART AS ADMINISTRATOR didn't happen (declined prompt, error).
     elevate_note:        Option<String>,
-    /// Blast radius of the action awaiting confirmation: (action label, lines).
-    impact_cache:        Option<(String, Vec<String>)>,
+    /// Blast radius of the action awaiting confirmation: (that action, lines).
+    /// Keyed by the whole action: three "Freeze X" rows share one label.
+    impact_cache:        Option<(Action, Vec<String>)>,
+    /// What the selected case's recommended action touches, keyed by (case,
+    /// records generation): reading window titles and the log every frame
+    /// cost work on an idle screen.
+    rec_touch_cache:     Option<((String, u64), Vec<String>)>,
     /// The Action Center asked for RESTART AS ADMINISTRATOR.
     pending_elevate:     bool,
+    /// "Hide for this session" on the Watching-only banner (never saved: the
+    /// next launch says it again while the app still isn't Administrator).
+    elev_banner_hidden:  bool,
+    /// Ctrl K command palette.
+    palette:             crate::ui::palette::Palette,
+    /// TIMELINE: window (session / 24 h / all) and order (first / recent / name).
+    timeline_window:     u8,
+    timeline_sort:       u8,
+    /// Panels drawn last frame: the dashboard plate wraps its contours round them.
+    plate_rects:         Vec<egui::Rect>,
+    /// The window's X asks: keep watching from the tray, or quit.
+    close_prompt:        bool,
+    /// Its remembered answer (see SessionMeta::close_to_tray).
+    close_choice:        Option<bool>,
+    /// The prompt's radio (true = tray) and "don't ask again".
+    close_pick_tray:     bool,
+    /// The intro setting (board H): "full" · "short" · "off".
+    intro_mode:          String,
+    /// First run on this PC (no saved session): the dashboard says WAKING UP.
+    first_run:           bool,
+    /// The Limited panel, open under the top bar's chip (its anchor).
+    limited_open:        Option<egui::Pos2>,
+    limited_just_opened: bool,
+    /// The Degraded panel (the Protection tile's "Why?").
+    degraded_open:       bool,
+    /// "Remind me next week" about stale threat lists (UNIX seconds).
+    lists_reminder:      f64,
+    /// The block confirm, while it is open (board F).
+    block_confirm:       Option<BlockConfirm>,
+    /// Blocks to take away when their hour is up.
+    timed_lifts:         Vec<TimedLift>,
+    close_remember:      bool,
+    /// MONITOR "Hold": the rows as they were when you pressed it, so nothing
+    /// moves while you read (live data keeps flowing underneath).
+    monitor_hold:        Option<Vec<ConnectionRecord>>,
+    /// G7 time scrubber: the moment MONITOR replays (None = live), its rows
+    /// (built once per moment and log change), and the strip's histogram.
+    replay_at:           Option<f64>,
+    replay_rows:         Option<(f64, u64, Vec<ConnectionRecord>)>,
+    replay_hist:         Option<(u64, i64, Vec<crate::core::replay::Bucket>)>,
 
     // LAN asset inventory — passive ARP/NDP neighbor discovery + rogue-device alerting
     lan:                 LanMonitor,
@@ -930,11 +1213,16 @@ pub struct ThoughtSlayerApp {
     /// U1: the previous "is my computer OK?" check (data/last_check.json).
     last_check:          crate::core::safety_check::LastCheckStore,
     /// U3: the open case's send-rate sample (case id, bytes, when, rate).
-    case_rate:           Option<(String, u64, f64, Option<f64>)>,
+
     /// P3: clipboard listener thread, the swap gate, and its banners.
     clip_watch:          crate::core::clipboard_guard::ClipboardWatch,
+    /// I-3: filters that cut security software off (read off-thread).
+    muzzle_watch:        crate::core::muzzle::MuzzleWatch,
     clip_guard:          crate::core::clipboard_guard::ClipGuard,
     clip_banners:        Vec<ClipBanner>,
+    paste_banner:        Option<PasteBanner>,
+    /// Something urgent asked for the window to come forward.
+    pending_show_window: bool,
     /// P4: camera/microphone use (registry watch), who is capturing now, the
     /// upload meter for just those programs, and captures already reported.
     capture:             crate::core::capture_watch::CaptureWatch,
@@ -964,10 +1252,25 @@ pub struct ThoughtSlayerApp {
     door_watch_at:       f64,
     /// "Turn the feature off" jobs (sc / net / reg, off the UI thread).
     feature_worker:      crate::core::feature_switch::FeatureWorker,
+    /// Start with Windows (core::autostart): the worker, what Task Scheduler
+    /// held at the last read, why this copy can't use it, and whether the
+    /// user turned it on this session.
+    autostart:           crate::core::autostart::Autostart,
+    autostart_state:     crate::core::autostart::State,
+    autostart_block:     Option<String>,
+    autostart_read_at:   f64,
+    autostart_asked:     bool,
+    own_exe:             String,
     /// Opt-in GeoIP update (DB-IP Lite), one at a time.
     geo_updater:         crate::core::geo_update::GeoUpdater,
     /// The window geometry last written (it's only written again on change).
     window_state_saved:  String,
+    /// The window's last position and size while NOT maximized (x, y, w, h):
+    /// what "restore" should come back to, also after a restart.
+    window_normal:       Option<(f32, f32, f32, f32)>,
+    /// The routers and DNS servers of the networks this PC is on right now
+    /// (normalized addresses, from the netpath watcher's adapter list).
+    net_infra:           std::collections::HashSet<String>,
     /// Frames never closer than one display refresh (input can arrive at 1 kHz).
     frame_cap:           crate::utils::frame_cap::FrameCap,
     /// Visual-preview hook (`…:storm`): request a frame every frame.
@@ -979,6 +1282,8 @@ pub struct ThoughtSlayerApp {
     // DNS provenance / direct-IP egress (DETECTION_BATCH1 #1) — which process
     // resolved which address; flags connections to addresses nobody resolved.
     dns_prov:            DnsProvenance,
+    /// Windows' DNS cache, read once at start (BATCH4 P-2).
+    dns_seed:            Option<std::sync::mpsc::Receiver<Vec<String>>>,
     // DGA / NXDOMAIN burst (DETECTION_BATCH1 #3) — per-process failed lookups
     // of machine-generated domain names.
     dga:                 DgaDetector,
@@ -1003,6 +1308,8 @@ pub struct ThoughtSlayerApp {
     blocked_rules:      Vec<String>, // cached from firewall.list_rules()
     blocked_rules_tick: f64,         // last time a refresh was kicked off
     blocked_rules_rx:   Option<std::sync::mpsc::Receiver<Vec<String>>>, // in-flight refresh
+    /// A rule listing has landed at least once (blocks from earlier runs known).
+    blocked_rules_loaded: bool,
 
     // Timeline threat markers (F10) — (unix timestamp, tag, message)
     alert_events: Vec<(f64, AlertTag, String)>,
@@ -1330,143 +1637,901 @@ fn graph_fit_view(g: &GraphLayout, rect: egui::Rect) -> (f32, egui::Vec2) {
     }
 }
 
-/// Card chrome colors, shared by every dashboard card so the grid reads as one
-/// surface.
-const DASH_CARD_BG:     egui::Color32 = egui::Color32::from_rgb(13, 14, 10);
-const DASH_CARD_BORDER: egui::Color32 = egui::Color32::from_rgb(48, 44, 30);
-const DASH_RULE:        egui::Color32 = egui::Color32::from_rgb(38, 35, 24);
-const DASH_TRACK:       egui::Color32 = egui::Color32::from_rgb(30, 28, 18); // bar backgrounds
+/// The one-word answer to "is my computer OK?", shared by the top bar, the
+/// dashboard hero and the tray. FOE traffic or a multi-stage incident → act
+/// now; any incident or threat alert → look; otherwise all clear.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Posture { AllClear, Look, ActNow }
 
-/// Content width for one card in a `cols`-column dashboard row, derived from the
-/// live available width so rows are fully deterministic (each framed card adds
-/// ~24px of horizontal margin). Floored, with a small minimum so a card can
-/// never collapse to nothing.
-fn dash_col_w(ui: &egui::Ui, cols: usize, gap: f32) -> f32 {
-    let cols = cols.max(1) as f32;
-    ((ui.available_width() - cols * 24.0 - (cols - 1.0) * gap) / cols).floor().max(56.0)
+impl Posture {
+    fn color(self) -> egui::Color32 {
+        match self {
+            Posture::AllClear => theme::COLOR_FRIEND,
+            Posture::Look => theme::SEV_HIGH,
+            Posture::ActNow => theme::SEV_CRITICAL,
+        }
+    }
+    /// (colour, short word) for the top-bar chip.
+    fn chip(self) -> (egui::Color32, &'static str) {
+        (self.color(), match self { Posture::AllClear => "All clear", Posture::Look => "Look", Posture::ActNow => "Act now" })
+    }
+    fn glyph(self) -> &'static str {
+        match self { Posture::AllClear => "\u{25CF}", Posture::Look => "\u{25B2}", Posture::ActNow => "\u{25C9}" }
+    }
+    fn title(self) -> &'static str {
+        match self { Posture::AllClear => "ALL CLEAR", Posture::Look => "SOMETHING NEEDS A LOOK", Posture::ActNow => "ACT NOW" }
+    }
 }
 
-/// Render a DASHBOARD card: a bordered surface with a left **accent bar** (a
-/// semantic status color), a gold title, a rule, and `content_w`×`min_height`
-/// content area. Built on `egui::Frame` (proven chrome) but only ever placed in
-/// an explicit `ui.horizontal` row — never `horizontal_wrapped`, which
-/// mis-measured framed content and silently dropped cards off the row.
-///
-/// Returns the card's *natural* content height (what the body needed, before
-/// `min_height` stretched it). The dashboard feeds each row's max natural
-/// height back in as next frame's `min_height`, so every card in a row renders
-/// the same height (the old fixed minimums let content overflow unevenly —
-/// ragged card bottoms), and spare window height is shared across rows.
-fn dash_card(ui: &mut egui::Ui, content_w: f32, min_height: f32, accent: egui::Color32,
-             title: &str, body: impl FnOnce(&mut egui::Ui)) -> f32 {
-    dash_card_ext(ui, content_w, min_height, accent, title, |_| {}, body)
+/// A command the palette can run (see `palette_items` / `run_palette`).
+#[derive(Clone, Debug)]
+enum PaletteCmd {
+    View(MainView),
+    Tab(BottomTab),
+    Program(String),
+    /// (remote ip, process)
+    Address(String, String),
+    Guide(&'static str),
+    Case(String),
+    Check,
+    UpdateLists,
+    ReloadIntel,
+    Export,
+    ToggleDecoy,
+    ToggleSoar,
+    RestartAdmin,
+    ShowBanner,
+    /// Apply a saved MONITOR filter (index into the presets).
+    Preset(usize),
+    /// Save the MONITOR's current filter + search as a preset.
+    SavePreset,
+    /// Delete a saved filter.
+    DeletePreset(usize),
+    /// A typed command ("block 1.2.3.4", "freeze x.exe"): the same action the
+    /// MONITOR menus run, with their confirmations (G6).
+    Act(TableAction),
 }
 
-/// `dash_card` with something beside the title (e.g. the hero's
-/// IS MY COMPUTER OK? button), on the title's own line.
-fn dash_card_ext(ui: &mut egui::Ui, content_w: f32, min_height: f32, accent: egui::Color32,
-                 title: &str, header: impl FnOnce(&mut egui::Ui), body: impl FnOnce(&mut egui::Ui)) -> f32 {
-    let mut natural = 0.0;
-    let inner = egui::Frame::default()
-        .fill(DASH_CARD_BG)
-        .stroke(egui::Stroke::new(1.0_f32, DASH_CARD_BORDER))
-        .rounding(egui::Rounding::same(5.0))
-        .inner_margin(egui::Margin { left: 13.0, right: 11.0, top: 9.0, bottom: 10.0 })
-        .show(ui, |ui| {
-            ui.set_width(content_w);
-            ui.set_min_height(min_height);
-            // Tight rhythm inside cards — the row gap (12px) was leaking in
-            // here and made every stat line float.
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-            let v = ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(title).monospace().size(theme::FS_SM)
-                        .color(theme::COLOR_GOLD_BRIGHT).strong());
-                    header(ui);
-                });
-                ui.add_space(1.0);
-                let sep_y = ui.cursor().top();
-                ui.painter().hline(ui.max_rect().x_range(), sep_y,
-                    egui::Stroke::new(1.0_f32, DASH_RULE));
-                ui.add_space(5.0);
-                body(ui);
-            });
-            natural = v.response.rect.height();
+/// What sits at the left of a top-bar chip.
+#[derive(Clone, Copy)]
+enum TopChipMark { Dot(bool), Shield }
+
+/// A rounded status chip in the top bar (posture, Limited). `Dot(true)` breathes.
+fn top_chip(ui: &mut egui::Ui, col: egui::Color32, word: &str, mark: TopChipMark) -> egui::Response {
+    let g = ui.painter().layout_no_wrap(word.to_string(), theme::strong(theme::FS_SM - 0.5), col);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(g.size().x + 37.0, 26.0), egui::Sense::click());
+    let p = ui.painter();
+    p.rect_filled(rect, 13.0, theme::COLOR_BG.gamma_multiply(0.7));
+    p.rect_stroke(rect, 13.0, egui::Stroke::new(1.0_f32, col.gamma_multiply(if resp.hovered() { 0.8 } else { 0.42 })));
+    let c = egui::pos2(rect.left() + 15.0, rect.center().y);
+    match mark {
+        TopChipMark::Dot(breathe) => {
+            let a = if breathe {
+                let t = ui.input(|i| i.time);
+                0.35 + 0.65 * (0.5 + 0.5 * (t * std::f64::consts::PI).cos()) as f32
+            } else { 1.0 };
+            p.circle_filled(c, 3.5, col.gamma_multiply(a));
+        }
+        TopChipMark::Shield => {
+            let s = egui::Stroke::new(1.6_f32, col);
+            let pts = vec![c + egui::vec2(0.0, -6.0), c + egui::vec2(5.0, -4.0), c + egui::vec2(5.0, 0.5),
+                           c + egui::vec2(0.0, 6.0), c + egui::vec2(-5.0, 0.5), c + egui::vec2(-5.0, -4.0)];
+            p.add(egui::Shape::closed_line(pts, s));
+        }
+    }
+    p.galley(egui::pos2(rect.left() + 26.0, rect.center().y - g.size().y / 2.0), g, col);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The command-palette button: a search field look-alike with its key.
+fn command_button(ui: &mut egui::Ui, w: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), egui::Sense::click());
+    let p = ui.painter();
+    let hov = resp.hovered();
+    p.rect_filled(rect, 4.0, theme::COLOR_BG.gamma_multiply(0.8));
+    p.rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32, if hov { theme::COLOR_HAIR_2 } else { theme::COLOR_HAIR }));
+    let col = if hov { theme::COLOR_TEXT_2 } else { theme::COLOR_TEXT_DIM };
+    let ic = egui::pos2(rect.left() + 16.0, rect.center().y);
+    p.circle_stroke(ic - egui::vec2(1.0, 1.0), 4.8, egui::Stroke::new(1.6_f32, col));
+    p.line_segment([ic + egui::vec2(2.5, 2.5), ic + egui::vec2(6.0, 6.0)], egui::Stroke::new(1.6_f32, col));
+    let kg = p.layout_no_wrap("Ctrl K".into(), theme::mono(theme::FS_XS - 1.0), theme::COLOR_TEXT_2);
+    if w >= 150.0 {
+        let kr = egui::Rect::from_min_size(egui::pos2(rect.right() - 8.0 - kg.size().x - 10.0,
+            rect.center().y - (kg.size().y + 5.0) / 2.0), kg.size() + egui::vec2(10.0, 5.0));
+        let tg = p.layout_no_wrap("Search or run a command\u{2026}".into(), theme::mono(theme::FS_SM), col);
+        let room = kr.left() - rect.left() - 36.0;
+        if tg.size().x <= room {
+            p.galley(egui::pos2(rect.left() + 28.0, rect.center().y - tg.size().y / 2.0), tg, col);
+        } else {
+            let sg = p.layout_no_wrap("Search\u{2026}".into(), theme::mono(theme::FS_SM), col);
+            p.galley(egui::pos2(rect.left() + 28.0, rect.center().y - sg.size().y / 2.0), sg, col);
+        }
+        theme::paint_kbd(p, kr, kg);
+    }
+    resp.on_hover_text("Search programs, addresses, views and the guide, or run a command (Ctrl K)")
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Bar tracks (also the incident severity bars).
+const DASH_TRACK:       egui::Color32 = egui::Color32::from_rgb(30, 27, 15);
+
+/// How many columns of at least `min_w` fit in `width`, and each one's width.
+fn dash_cols(width: f32, n_max: usize, min_w: f32, gap: f32) -> (usize, f32) {
+    let mut n = n_max.max(1);
+    while n > 1 && (width - gap * (n - 1) as f32) / (n as f32) < min_w { n -= 1; }
+    (n, ((width - gap * (n - 1) as f32) / n as f32).floor())
+}
+
+/// Lay out panels `n` to a row; each closure draws one and returns its height.
+/// `meas` gets the tallest, so next frame every panel in the row matches it.
+fn dash_flow<'a>(ui: &mut egui::Ui, items: Vec<Box<dyn FnOnce(&mut egui::Ui) -> f32 + 'a>>, n: usize, gap: f32, meas: &mut f32) {
+    let mut it = items.into_iter().peekable();
+    while it.peek().is_some() {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for _ in 0..n {
+                if let Some(f) = it.next() { *meas = meas.max(f(ui)); }
+            }
         });
-    // Accent bar over the card's left edge (drawn after so it sits on the border).
-    let r = inner.response.rect;
-    ui.painter().rect_filled(
-        egui::Rect::from_min_size(r.min, egui::vec2(3.0, r.height())),
-        egui::Rounding { nw: 5.0, sw: 5.0, ne: 0.0, se: 0.0 }, accent);
-    natural
+    }
 }
 
-/// A big "hero" number with a small caption to its right (for the card headline).
-fn dash_hero(ui: &mut egui::Ui, value: &str, label: &str, color: egui::Color32) {
+/// A panel `w` wide, at least `min_h` tall (the row's tallest last frame).
+/// Returns its natural height.
+fn dash_panel(ui: &mut egui::Ui, w: f32, min_h: f32, tick: egui::Color32, body: impl FnOnce(&mut egui::Ui)) -> f32 {
+    let mut nat = 0.0;
+    theme::panel_with(ui, theme::panel_frame().inner_margin(egui::Margin::symmetric(14.0, 11.0)), tick, |ui| {
+        ui.set_width(w - 30.0);
+        ui.spacing_mut().item_spacing.y = 6.0;
+        let top = ui.cursor().top();
+        ui.vertical(|ui| body(ui));
+        nat = ui.min_rect().bottom() - top + 24.0;
+        ui.set_min_height((min_h - 24.0).max(0.0));
+    });
+    nat
+}
+
+/// A KPI tile: label + rule, a big display number with its caption, then `body`.
+fn dash_tile(ui: &mut egui::Ui, w: f32, min_h: f32, title: &str, big: &str, big_col: egui::Color32,
+             sub: &str, body: impl FnOnce(&mut egui::Ui)) -> f32 {
+    dash_panel(ui, w, min_h, theme::P_PHOSPHOR, |ui| {
+        dash_head(ui, title, None);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.label(egui::RichText::new(big).font(theme::display(theme::FS_DISPLAY)).color(big_col));
+            ui.label(egui::RichText::new(sub).font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_2));
+        });
+        body(ui);
+    })
+}
+
+/// A section label with the fading tick rule, and an optional right label.
+fn dash_head(ui: &mut egui::Ui, title: &str, right: Option<&str>) {
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(value).monospace().size(30.0).color(color).strong());
-        ui.add_space(5.0);
-        ui.vertical(|ui| {
-            ui.add_space(12.0);
-            ui.label(egui::RichText::new(label).monospace().size(9.0).color(theme::COLOR_TEXT_DIM));
-        });
+        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.label(theme::lbl(title));
+        let rw = right.map(|r| ui.painter().layout_no_wrap(r.to_uppercase(), theme::strong(theme::FS_XS), theme::COLOR_TEXT_DIM).size().x + 18.0).unwrap_or(0.0);
+        let w = ui.available_width() - rw;
+        if w > 20.0 {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(w, 7.0), egui::Sense::hover());
+            theme::paint_rule(ui.painter(), r);
+        }
+        if let Some(r) = right { ui.label(theme::lbl(r)); }
     });
 }
 
-/// A "LABEL ........ value" row (value right-aligned) inside a dashboard card,
-/// with a faint dotted leader so the eye tracks label → value across the gap.
-fn dash_stat(ui: &mut egui::Ui, label: &str, value: &str, color: egui::Color32) -> egui::Response {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).monospace().size(theme::FS_SM)
-            .color(egui::Color32::from_rgb(125, 122, 110)));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(egui::RichText::new(value).monospace().size(12.0).color(color).strong());
-        });
-    }).response
+/// A gold text link ("Open Action Center →").
+fn dash_link(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let r = ui.add(egui::Label::new(egui::RichText::new(text).font(theme::mono(theme::FS_SM)).color(theme::COLOR_GOLD_BRIGHT))
+        .sense(egui::Sense::click()));
+    if r.hovered() {
+        ui.painter().hline(r.rect.x_range(), r.rect.bottom(), egui::Stroke::new(1.0_f32, theme::COLOR_GOLD_BRIGHT.gamma_multiply(0.6)));
+    }
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Draw a filled area-under-line sparkline of `samples` into `rect`. The area is
-/// tessellated into per-segment convex trapezoids (robust for a concave y=f(x)
-/// profile), topped by the line and a marker on the latest sample.
-fn dash_sparkline(painter: &egui::Painter, rect: egui::Rect, samples: &[f32],
-                  line: egui::Color32, fill: egui::Color32) {
-    if samples.len() < 2 { return; }
+/// A sensor "instrument" chip: a dot, the sensor's name, its value.
+fn inst_chip(ui: &mut egui::Ui, col: egui::Color32, name: &str, value: &str) -> egui::Response {
+    let ng = ui.painter().layout_no_wrap(name.to_string(), theme::mono(theme::FS_SM - 0.5), col);
+    let vg = ui.painter().layout_no_wrap(value.to_string(), theme::strong(theme::FS_SM - 0.5), theme::COLOR_TEXT);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(7.0 + 6.0 + ng.size().x + 6.0 + vg.size().x + 6.0, 20.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.circle_filled(egui::pos2(rect.left() + 3.5, rect.center().y), 3.0, col);
+    let x = rect.left() + 13.0;
+    let nw = ng.size().x;
+    p.galley(egui::pos2(x, rect.center().y - ng.size().y / 2.0), ng, col);
+    p.galley(egui::pos2(x + nw + 6.0, rect.center().y - vg.size().y / 2.0), vg, theme::COLOR_TEXT);
+    resp
+}
+
+/// The sensor's plain name for the sensor chips.
+fn sensor_plain(name: &str) -> &'static str {
+    match name {
+        "ADMIN" => "Admin", "ETW" => "Kernel events", "DNS WATCH" => "DNS watch", "INTEL" => "Threat lists",
+        "FILE WATCH" => "File watch", "RESPONSES" => "Responses", _ => "Sensor",
+    }
+}
+
+/// "a", "a and b", "a, b and c".
+fn join_and(items: &[String]) -> String {
+    match items.len() {
+        0 => String::new(),
+        1 => items[0].clone(),
+        n => format!("{} and {}", items[..n - 1].join(", "), items[n - 1]),
+    }
+}
+
+fn cap_first(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() { Some(f) => f.to_uppercase().collect::<String>() + c.as_str(), None => String::new() }
+}
+
+/// The connection-rate trend (board B): dashed guides at quarters, a hatched
+/// area, a bright line, and a dashed marker at the detection it names. The
+/// window is `slots` points wide and fills from the right ("now").
+/// `mark` = how far back the marker is, 0 (now) … 1 (30 min ago).
+fn dash_trend(p: &egui::Painter, rect: egui::Rect, samples: &[f32], slots: usize, mark: Option<f32>, col: egui::Color32) {
+    for k in 1..4 {
+        let y = rect.top() + rect.height() * k as f32 / 4.0;
+        dashed_hline(p, rect.x_range(), y, theme::P_PHOSPHOR.gamma_multiply(0.12));
+    }
+    if let Some(m) = mark {
+        let x = rect.right() - rect.width() * m.clamp(0.0, 1.0);
+        dashed_vline(p, x, rect.top()..=rect.bottom(), theme::SEV_HIGH.gamma_multiply(0.6));
+    }
+    if samples.is_empty() { return; }
+    let max = samples.iter().copied().fold(0.0_f32, f32::max).max(0.5);
+    let step = rect.width() / (slots.max(2) - 1) as f32;
     let n = samples.len();
-    let max_v = samples.iter().copied().fold(0.0_f32, f32::max).max(0.001);
-    let x_of = |i: usize| rect.left() + rect.width() * (i as f32 / (n - 1) as f32);
-    let y_of = |v: f32|  rect.bottom() - (v / max_v).clamp(0.0, 1.0) * (rect.height() - 2.0);
-    for i in 0..n - 1 {
-        let (x0, x1) = (x_of(i), x_of(i + 1));
-        let (y0, y1) = (y_of(samples[i]), y_of(samples[i + 1]));
-        painter.add(egui::Shape::convex_polygon(
-            vec![egui::pos2(x0, rect.bottom()), egui::pos2(x0, y0),
-                 egui::pos2(x1, y1), egui::pos2(x1, rect.bottom())],
-            fill, egui::Stroke::NONE));
+    let pt = |i: usize, v: f32| egui::pos2(rect.right() - (n - 1 - i) as f32 * step,
+                                           rect.bottom() - 2.0 - (rect.height() - 6.0) * (v / max));
+    let line: Vec<egui::Pos2> = samples.iter().enumerate().map(|(i, v)| pt(i, *v)).collect();
+    // Hatch under the line: one diagonal every 4 px, cut at the curve.
+    let x0 = line[0].x;
+    let mut x = x0;
+    while x < rect.right() && n >= 2 {
+        let t = ((x - x0) / step).clamp(0.0, (n - 1) as f32);
+        let i = (t.floor() as usize).min(n - 2);
+        let f = t - i as f32;
+        let y = line[i].y + (line[i + 1].y - line[i].y) * f;
+        if y < rect.bottom() - 1.0 {
+            let mut yy = rect.bottom();
+            while yy > y + 0.5 {
+                let y2 = (yy - 4.0).max(y);
+                p.line_segment([egui::pos2(x, yy), egui::pos2(x + (yy - y2), y2)],
+                    egui::Stroke::new(0.7_f32, theme::P_PHOSPHOR.gamma_multiply(0.55)));
+                yy -= 4.0;
+            }
+        }
+        x += 4.0;
     }
-    let pts: Vec<egui::Pos2> = (0..n).map(|i| egui::pos2(x_of(i), y_of(samples[i]))).collect();
-    painter.add(egui::Shape::line(pts, egui::Stroke::new(1.4_f32, line)));
-    let last = egui::pos2(x_of(n - 1), y_of(samples[n - 1]));
-    painter.circle_filled(last, 2.2, line);
+    if n >= 2 { p.add(egui::Shape::line(line, egui::Stroke::new(1.6_f32, col))); }
+    else { p.circle_filled(line[0], 2.0, col); }
 }
 
-/// Draw a horizontal proportion bar split into weighted colored segments over a
-/// dark track. Zero-total renders just the track.
-fn dash_stacked_bar(painter: &egui::Painter, rect: egui::Rect, segs: &[(usize, egui::Color32)]) {
-    let rounding = egui::Rounding::same(2.0);
-    painter.rect_filled(rect, rounding, DASH_TRACK);
-    let total: usize = segs.iter().map(|(c, _)| *c).sum();
-    if total == 0 { return; }
+/// A dashed vertical line (3 on, 4 off).
+fn dashed_vline(p: &egui::Painter, x: f32, ys: std::ops::RangeInclusive<f32>, col: egui::Color32) {
+    let mut y = *ys.start();
+    while y < *ys.end() {
+        p.vline(x, y..=(y + 3.0).min(*ys.end()), egui::Stroke::new(1.0_f32, col));
+        y += 7.0;
+    }
+}
+
+/// A dashed horizontal line (2 on, 4 off).
+fn dashed_hline(p: &egui::Painter, xs: egui::Rangef, y: f32, col: egui::Color32) {
+    let mut x = xs.min;
+    while x < xs.max {
+        p.hline(x..=(x + 2.0).min(xs.max), y, egui::Stroke::new(1.0_f32, col));
+        x += 6.0;
+    }
+}
+
+/// The verdict mix as one segmented bar (2 px gaps).
+fn dash_mix_bar(p: &egui::Painter, rect: egui::Rect, segs: &[(usize, egui::Color32)]) {
+    let total: usize = segs.iter().map(|s| s.0).sum();
+    if total == 0 { p.rect_filled(rect, 0.0, DASH_TRACK); return; }
+    let live: Vec<_> = segs.iter().filter(|s| s.0 > 0).collect();
+    let gaps = 2.0 * live.len().saturating_sub(1) as f32;
     let mut x = rect.left();
-    for (c, col) in segs {
-        if *c == 0 { continue; }
-        let w = rect.width() * (*c as f32 / total as f32);
-        painter.rect_filled(
-            egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height())),
-            egui::Rounding::ZERO, *col);
-        x += w;
+    for (n, col) in live {
+        let w = ((rect.width() - gaps) * *n as f32 / total as f32).max(2.0);
+        p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height())), 0.0, *col);
+        x += w + 2.0;
     }
 }
 
+/// A label + count row with a ticked bar under it (board B's `.tbar`: 9 px,
+/// 2.4 px ticks every 4 px, only as long as its share). `indent` starts the
+/// bar under the label's second column (where they go: after the code).
+fn dash_bar_row(ui: &mut egui::Ui, mark: Option<theme::Mark>, label: &str, value: &str, frac: f32,
+                text_col: egui::Color32, bar_col: egui::Color32, indent: f32) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), egui::Sense::click());
+    let p = ui.painter();
+    if resp.hovered() { p.rect_filled(rect.expand2(egui::vec2(4.0, 1.0)), 3.0, theme::COLOR_PANEL_2); }
+    let ty = rect.top() + 9.0;
+    let mut x = rect.left();
+    if let Some(m) = mark { theme::paint_mark(p, egui::pos2(x + 4.0, ty), 7.0, m, m.ink()); x += 16.0; }
+    let font = theme::mono(12.5);
+    let vg = p.layout_no_wrap(value.to_string(), font.clone(), theme::COLOR_TEXT);
+    let mut job = egui::text::LayoutJob::single_section(label.to_string(),
+        egui::TextFormat { font_id: font, color: text_col, ..Default::default() });
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.right() - x - vg.size().x - 14.0);
+    let lg = p.layout_job(job);
+    p.galley(egui::pos2(x, ty - lg.size().y / 2.0), lg, text_col);
+    p.galley(egui::pos2(rect.right() - vg.size().x, ty - vg.size().y / 2.0), vg, theme::COLOR_TEXT);
+    let bx = rect.left() + indent;
+    let bw = ((rect.width() - indent) * frac.clamp(0.0, 1.0)).max(2.4);
+    let mut tx = bx;
+    while tx < bx + bw {
+        p.rect_filled(egui::Rect::from_min_max(egui::pos2(tx, rect.bottom() - 11.0), egui::pos2((tx + 2.4).min(bx + bw), rect.bottom() - 2.0)), 0.0, bar_col);
+        tx += 4.0;
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The SELECTED card's content.
+struct MapCard {
+    title: String, plain: String, mark: theme::Mark, foe: bool, cc: String,
+    tags: Vec<String>,
+    /// The three big numbers: (label, value).
+    stats: [(&'static str, String); 3],
+    /// One connection: labelled facts (program, publisher, network…).
+    facts: Vec<(&'static str, String)>,
+    /// One connection: the evidence behind its verdict, strongest first.
+    why: Vec<(i16, String)>,
+    /// One connection: (address, program) for Inspect.
+    inspect: Option<(String, String)>,
+    /// One connection picked inside a place of this many addresses ("‹ Whole place").
+    whole: Option<usize>,
+    /// What "Show in Monitor" searches for.
+    search: String,
+    ips: Vec<String>,
+}
+
+/// "Google LLC cloud in Kansas City": what kind of network a place is, in words.
+fn place_words(org: &str, infra: Option<crate::core::infra::Infra>, city: &str, country: &str) -> String {
+    use crate::core::infra::Infra;
+    let place = if !city.is_empty() { city } else if !country.is_empty() { country } else { "an unknown place" };
+    match infra {
+        Some(Infra::Hosting) => format!("A rented server in {}", if country.is_empty() { place } else { country }),
+        Some(Infra::Cloud) => format!("{} cloud in {}", if org.is_empty() { "A" } else { org }, place),
+        Some(Infra::Cdn) => format!("A content network ({}) in {}", if org.is_empty() { "CDN" } else { org }, place),
+        Some(Infra::Home) | Some(Infra::Mobile) => format!("A home or mobile connection in {}", place),
+        _ => format!("{} in {}", if org.is_empty() { "A server" } else { org }, place),
+    }
+}
+
+/// The organisation part of an ASN string ("AS15169 Google LLC" → "Google LLC").
+fn asn_org(asn: &str) -> &str {
+    asn.split_once(' ').map(|(_, o)| o.trim()).unwrap_or("")
+}
+
+/// The sentence that closes a SELECTED card: why it holds its verdict.
+fn verdict_words(mark: theme::Mark, foe_reason: Option<&str>) -> String {
+    match mark {
+        theme::Mark::Foe => foe_reason.filter(|r| !r.trim().is_empty())
+            .map(|r| format!(" {}.", r.trim().trim_end_matches('.'))).unwrap_or_default(),
+        theme::Mark::Routine => " Every fact explains it.".into(),
+        theme::Mark::Unknown => " Nothing points to a threat, but nothing explains it yet.".into(),
+        _ => String::new(),
+    }
+}
+
+/// The SELECTED card for one connection picked inside a place. `rec` is its
+/// live record; without one, `past` is the log's memory of it (it ended).
+#[allow(clippy::too_many_arguments)]
+fn map_pick_card(p: &MapPick, rec: Option<&ConnectionRecord>, past: Option<&crate::core::connection_log::LogEntry>,
+                 geo: &crate::core::models::GeoInfo, host: Option<&str>, service: Option<&str>,
+                 bytes_on: bool, place_n: usize) -> MapCard {
+    let process = rec.map(|r| r.process_name.as_str()).or(past.map(|e| e.process_name.as_str()))
+        .filter(|s| !s.is_empty()).unwrap_or(p.process.as_str());
+    let pid = rec.map(|r| r.pid).or(past.map(|e| e.pid)).filter(|&x| x > 0).unwrap_or(p.pid);
+    let port = rec.map(|r| r.key.remote_port).or(past.map(|e| e.remote_port)).filter(|&x| x > 0).unwrap_or(p.port);
+    let mark = match (rec, past) {
+        (Some(r), _) => theme::classification_mark(r.classification, r.evidence.routine),
+        (None, Some(e)) => theme::classification_mark(e.classification, false),
+        _ => theme::Mark::Unknown,
+    };
+    let foe = mark == theme::Mark::Foe;
+    let infra = crate::core::infra::classify(&geo.asn);
+    let what = place_words(asn_org(&geo.asn), infra, &geo.city, &geo.country_name);
+    let host = host.filter(|h| !h.is_empty());
+    let name = host.unwrap_or(&p.ip);
+    let title = if port > 0 { format!("{} :{}", name, port) } else { name.to_string() };
+    let who = if process.is_empty() { "A program Windows didn't name".to_string() } else { process.to_string() };
+    let live = rec.map_or(false, |r| !matches!(r.state.as_str(), "CLOSED" | "TIME_WAIT"));
+    let mut plain = match (rec, past) {
+        (Some(_), _) if live => format!("{} talks to {}.", who, lower_article(&what)),
+        (Some(_), _) => format!("{} talked to {}; the connection is closing.", who, lower_article(&what)),
+        (None, Some(e)) => format!("{} talked to {}; it ended at {}.", who, lower_article(&what),
+            fmt_hms(e.timestamp + e.duration.max(0.0)).chars().take(5).collect::<String>()),
+        (None, None) => format!("{} talked to {}.", who, lower_article(&what)),
+    };
+    plain.push_str(&verdict_words(mark, rec.filter(|r| r.classification == Classification::Foe).map(|r| r.verdict_reason.as_str())));
+
+    let mut facts: Vec<(&'static str, String)> = Vec::new();
+    facts.push(("program", if pid > 0 { format!("{} \u{00B7} PID {}", who, pid) } else { who.clone() }));
+    if let Some(r) = rec {
+        facts.push(("publisher", if r.sig_pending { "checking the signature\u{2026}".into() }
+            else if r.signed && !r.signer.is_empty() { r.signer.clone() }
+            else if r.signed { "signed".into() } else { "not signed".into() }));
+    }
+    if let Some(s) = service.filter(|s| !s.is_empty()) { facts.push(("service", s.to_string())); }
+    if let Some(r) = rec.filter(|r| !r.parent_process_name.is_empty()) { facts.push(("started by", r.parent_process_name.clone())); }
+    if host.is_some() { facts.push(("address", p.ip.clone())); }
+    if !geo.asn.is_empty() { facts.push(("network", geo.asn.clone())); }
+    let place = geo.display();
+    if !place.is_empty() {
+        facts.push(("place", if geo.city.is_empty() { format!("{} (no city: approximate)", place) } else { place }));
+    }
+    if let Some(r) = rec.filter(|r| r.first_seen > 0.0) {
+        facts.push(("since", fmt_hms(r.first_seen).chars().take(5).collect()));
+    }
+
+    let state = if live { "open" } else if rec.is_some() { "ending" } else { "ended" };
+    let bytes = |b: u64| if bytes_on && rec.is_some() { crate::utils::net::format_bytes(b as f64) } else { "\u{2014}".into() };
+    MapCard {
+        title, plain, mark, foe, cc: geo.country_code.clone(),
+        tags: infra.map(|i| i.tag().to_string()).into_iter().collect(),
+        stats: [("state", state.into()), ("sent", bytes(rec.map_or(0, |r| r.tx_bytes))), ("received", bytes(rec.map_or(0, |r| r.rx_bytes)))],
+        facts,
+        why: rec.map(|r| r.evidence.factors.iter().take(3).map(|f| (f.weight, f.text.clone())).collect()).unwrap_or_default(),
+        inspect: Some((p.ip.clone(), process.to_string())),
+        whole: Some(place_n),
+        search: p.ip.clone(),
+        ips: vec![p.ip.clone()],
+    }
+}
+
+/// "A rented server in X" → "a rented server in X" mid-sentence; a name such
+/// as "Google LLC cloud" keeps its capital.
+fn lower_article(s: &str) -> String {
+    for article in ["A ", "An "] {
+        if let Some(rest) = s.strip_prefix(article) { return format!("{}{}", article.to_lowercase(), rest); }
+    }
+    s.to_string()
+}
+
+/// The Windows service behind a connection, in words (`service_story`).
+struct ServiceStory {
+    /// "DNS Client (Dnscache)".
+    title:       String,
+    /// Its own description, as Windows shows it.
+    description: String,
+    /// Who signed its code ("checking…" until known).
+    publisher:   String,
+    /// Labelled facts: code, publisher, account, start, group, port.
+    facts:       Vec<(&'static str, String)>,
+}
+
+/// A network-type tag on the SELECTED card (CDN, CLOUD, HOSTING…).
+fn infra_tag(ui: &mut egui::Ui, t: &str) {
+    let g = theme::spaced(ui.painter(), &t.to_uppercase(), theme::strong(theme::FS_XS - 1.0), theme::COLOR_TEXT_2, 0.8);
+    let (r, _) = ui.allocate_exact_size(g.size() + egui::vec2(14.0, 8.0), egui::Sense::hover());
+    ui.painter().rect_stroke(r, 3.0, egui::Stroke::new(1.0_f32, theme::COLOR_HAIR_2));
+    ui.painter().galley(r.center() - g.size() / 2.0, g, theme::COLOR_TEXT_2);
+}
+
+/// What the MAP rail's SELECTED card shows.
+#[derive(Clone, Debug, PartialEq)]
+enum MapSel {
+    /// A place on the map: the addresses clustered there.
+    Place(Vec<String>),
+    /// A country (code), picked in the rail's list.
+    Country(String),
+}
+
+/// One connection picked inside the selected place (a row of the marker's
+/// list): the SELECTED card follows it. Port 0 = known only from the log.
+#[derive(Clone, Debug, PartialEq)]
+struct MapPick { ip: String, process: String, pid: u32, port: u16 }
+
+impl MapPick {
+    fn of(e: &MapMenuEntry) -> Self {
+        Self { ip: e.ip.clone(), process: e.process.clone(), pid: e.pid, port: e.port }
+    }
+}
+
+/// The small line and the "show all" button under an empty MONITOR view.
+/// Live: when it was last checked, against what. A replayed moment
+/// (`replayed` = its time): what it is — the log, read-only — never the live
+/// check. No button when there is nothing to show (it would do nothing).
+fn empty_view_words(replayed: Option<&str>, total: usize, checked_secs: f64, entries: usize, detectors: usize) -> (String, Option<String>) {
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    match replayed {
+        Some(at) => (format!("Replaying {} from the connection log \u{2014} read-only; it is not checked again.", at),
+                     (total > 0).then(|| format!("Show all {} connection{} open then", total, plural(total)))),
+        None => (format!("Checked {} against {} entries and {} detectors.",
+                         if checked_secs < 2.0 { "just now".to_string() } else { format!("{:.0} s ago", checked_secs) },
+                         group_digits(entries as u64), detectors),
+                 (total > 0).then(|| format!("Show all {} connection{}", total, plural(total)))),
+    }
+}
+
+/// A log entry owned by Windows' parking place for closing connections
+/// (pid 0, "System Idle"): its program had already let go, so it is not
+/// the program.
+fn parked_owner(e: &crate::core::connection_log::LogEntry) -> bool {
+    e.pid == 0 || e.process_name.eq_ignore_ascii_case("System Idle")
+}
+
+/// The program a past conversation belonged to: the entry's own unless it is
+/// parked under System Idle; then the same connection's earlier entry under
+/// a real program, if the log has one. None: not known — never System Idle.
+fn past_owner<'a>(entries: impl DoubleEndedIterator<Item = &'a crate::core::connection_log::LogEntry>,
+                  e: &crate::core::connection_log::LogEntry) -> Option<String> {
+    use crate::core::process_resolver::is_placeholder_name;
+    let real = |x: &crate::core::connection_log::LogEntry| !parked_owner(x) && x.pid > 4 && !is_placeholder_name(&x.process_name);
+    if !parked_owner(e) {
+        return (!crate::core::process_resolver::is_shared_placeholder(&e.process_name)).then(|| e.process_name.clone());
+    }
+    entries.rev().find(|x| real(x) && x.remote_addr == e.remote_addr && x.remote_port == e.remote_port
+            && x.local_addr == e.local_addr && x.local_port == e.local_port && x.protocol == e.protocol)
+        .map(|x| x.process_name.clone())
+}
+
+/// This program's own file ("" if Windows won't say).
+fn own_exe_path() -> String {
+    std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The row of the only program holding this UDP port (on the event's address
+/// or a wildcard bind). None when nobody does, or several do.
+fn sole_udp_holder(records: &[ConnectionRecord], key: &ConnectionKey, wild: &[&str]) -> Option<usize> {
+    let mut holders = records.iter().enumerate().filter(|(_, r)| r.key.protocol == "UDP" && r.state != "CLOSED"
+        && r.key.local_port == key.local_port
+        && (r.key.local_addr == key.local_addr || wild.contains(&r.key.local_addr.as_str())));
+    let first = holders.next()?.0;
+    holders.next().is_none().then_some(first)
+}
+
+/// The Inspector's IN PLAIN WORDS for an UNKNOWN live connection. When the
+/// facts on record count against it ("Worth a look"), it never calls it
+/// ordinary traffic on its way to Routine (Truth: the two lines agree).
+fn unknown_plain_words(name: &str, who: &str, whr: &str, worth_a_look: bool) -> String {
+    if worth_a_look {
+        format!("{} is talking to {}{}. No list names it, but the facts on record count against it; every detector still watches it.",
+            name, who, whr)
+    } else {
+        format!("{} is talking to {}{}. Ordinary traffic that nothing explains yet; every detector still watches it, and it becomes Routine once the evidence builds up.",
+            name, who, whr)
+    }
+}
+
+/// A held process's recorded start time and the one its pid has now name
+/// the same process. Unknown on either side is NOT a match: a pid whose start
+/// can't be read could be anyone the pid was given to since.
+fn same_start(held: Option<f64>, now: Option<f64>) -> bool {
+    matches!((held, now), (Some(a), Some(b)) if (a - b).abs() < 2.0)
+}
+
+/// Where ContainTree's "own normal" ends: a margin before the incident's
+/// first signal (detections lag the connections that caused them), and never
+/// later than the start of the earliest held process — what this copy did
+/// before the first signal (a quiet beacon) is not its normal.
+fn containment_cutoff(first_seen: f64, held: &[(u32, Option<f64>)]) -> f64 {
+    const MARGIN_SECS: f64 = 120.0;
+    held.iter().filter_map(|h| h.1).fold(first_seen - MARGIN_SECS, f64::min)
+}
+
+/// ContainTree's "own normal" (BATCH4 I-3): the public addresses these
+/// program names used before `cutoff` — at or before the held processes' own
+/// start, so nothing this copy did counts (a beacon that ran for 20 minutes
+/// before the first signal included) — and never from the held pids.
+/// Not FOE then or now, and `usable`.
+fn containment_normal<'a>(entries: impl Iterator<Item = &'a crate::core::connection_log::LogEntry>,
+                          names: &std::collections::BTreeSet<String>, pids: &[u32], cutoff: f64,
+                          usable: impl Fn(&str) -> bool) -> std::collections::HashSet<String> {
+    entries.filter(|e| e.timestamp < cutoff && !pids.contains(&e.pid)
+            && names.contains(&e.process_name.to_ascii_lowercase())
+            && e.classification != Classification::Foe && e.cls_then != Some(Classification::Foe)
+            && usable(&e.remote_addr))
+        .map(|e| crate::utils::net::normalize_ip(&e.remote_addr)).collect()
+}
+
+/// G6's verb commands for `verb` on `target`: exactly what MONITOR's own
+/// menus would offer for it (the same Administrator and protected-program
+/// checks as `connection_table`), and only for a program or address that is
+/// live in `records` — nothing runs against something ThoughtSlayer can't see.
+/// Without Administrator, block and kick say so instead of acting.
+fn palette_verb_items(verb: &str, target: &str, records: &[ConnectionRecord], elevated: bool,
+                      trusted: impl Fn(&str) -> bool) -> Vec<(String, &'static str, TableAction)> {
+    use crate::core::process_resolver::is_placeholder_name;
+    const NEEDS_ADMIN: &str = "\u{00B7} needs Administrator \u{2014} restart as admin to use it";
+    let mut out = Vec::new();
+    let tcp_peer = |r: &ConnectionRecord| !r.key.remote_addr.is_empty() && r.key.protocol != "UDP";
+    if target.parse::<std::net::IpAddr>().is_ok() {
+        let ip = crate::utils::net::normalize_ip(target);
+        let live: Vec<&ConnectionRecord> = records.iter().filter(|r| r.key.remote_addr == ip).collect();
+        let Some(first) = live.first() else { return out };
+        let blockable = live.iter().any(|r| tcp_peer(r));
+        match verb {
+            "block" if blockable && elevated => out.push((format!("Block {}", ip), "\u{00B7} asks first, names what else uses it \u{00B7} undoable", TableAction::AskBlock(ip.clone()))),
+            "block" if blockable => out.push((format!("Block {}", ip), NEEDS_ADMIN, TableAction::NeedsAdmin("Blocking an address"))),
+            "inspect" => out.push((format!("Inspect {}", ip), "", TableAction::Inspect(ip.clone(), first.process_name.clone()))),
+            "log" => out.push((format!("Find {} in the connection log", ip), "", TableAction::FindInLog(ip.clone()))),
+            _ => {}
+        }
+        return out;
+    }
+    // The live programs the target names, in first-seen order, at most four.
+    let mut progs: Vec<String> = Vec::new();
+    for r in records {
+        if r.process_name.is_empty() || r.process_name.starts_with('<') || !r.process_name.to_lowercase().contains(target) { continue; }
+        if !progs.contains(&r.process_name) { progs.push(r.process_name.clone()); }
+        if progs.len() >= 4 { break; }
+    }
+    for name in progs {
+        let mine: Vec<&ConnectionRecord> = records.iter().filter(|r| r.process_name == name).collect();
+        let r = mine[0];
+        let named = r.pid > 4 && !is_placeholder_name(&name);
+        let protected = is_protected_process(&name);
+        let has_file = mine.iter().any(|x| x.pid > 4 && !x.process_path.is_empty());
+        let peer = mine.iter().copied().find(|x| tcp_peer(x));
+        let item = match verb {
+            "block" if named && has_file && !protected => Some(if elevated {
+                (format!("Block every connection of {}", name), "\u{00B7} asks first \u{00B7} undoable", TableAction::AskBlockProgram(name.clone()))
+            } else {
+                (format!("Block every connection of {}", name), NEEDS_ADMIN, TableAction::NeedsAdmin("Blocking a program"))
+            }),
+            "inspect" => Some((format!("Inspect {} \u{2192} {}", name, r.key.remote_addr), "", TableAction::Inspect(r.key.remote_addr.clone(), name.clone()))),
+            "freeze" if named && !protected =>
+                Some((format!("Freeze {} (pid {})", name, r.pid), "\u{00B7} pause it and cut its network \u{00B7} thaw any time", TableAction::Freeze(r.pid, name.clone(), r.process_path.clone()))),
+            "map" => Some((format!("Show {} on the map", name), "", TableAction::ShowOnMap(name.clone()))),
+            "case" if named => Some((format!("Write a case file about {}", name), "\u{00B7} offline HTML", TableAction::CaseFile(name.clone()))),
+            "trust" if named => Some((format!("{} {}", if trusted(&name) { "Stop trusting" } else { "Trust" }, name),
+                        "\u{00B7} while its file and signer stay the same \u{00B7} undoable", TableAction::ToggleTrust(name.clone()))),
+            "log" => Some((format!("Find {} in the connection log", name), "", TableAction::FindInLog(name.clone()))),
+            "kick" => peer.map(|p| if elevated {
+                (format!("Cut {} \u{2192} {}", name, p.key.remote_addr), "\u{00B7} it may reconnect", TableAction::KickConnection(p.key.clone()))
+            } else {
+                (format!("Cut {} \u{2192} {}", name, p.key.remote_addr), NEEDS_ADMIN, TableAction::NeedsAdmin("Kicking a connection"))
+            }),
+            _ => None,
+        };
+        out.extend(item);
+    }
+    out
+}
+
+fn now_unix_secs() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
+}
+
+/// The MAP time window's span in seconds (None = live only).
+fn map_window_secs(w: u8) -> Option<f64> {
+    match w { 0 => None, 1 => Some(3_600.0), 2 => Some(86_400.0), _ => Some(7.0 * 86_400.0) }
+}
+
+/// A small toggle chip on the map's legend plate (lit = on).
+fn map_chip(p: &egui::Painter, r: egui::Rect, g: std::sync::Arc<egui::Galley>, on: bool, hovered: bool) {
+    if on { p.rect_filled(r, 9.0, theme::P_PHOSPHOR.gamma_multiply(0.14)); }
+    else if hovered { p.rect_filled(r, 9.0, theme::COLOR_PANEL_2); }
+    p.rect_stroke(r, 9.0, egui::Stroke::new(1.0_f32, if on { theme::P_PHOSPHOR } else if hovered { theme::COLOR_HAIR_2 } else { theme::COLOR_HAIR }));
+    p.galley_with_override_text_color(egui::pos2(r.left() + 8.0, r.center().y - g.size().y / 2.0), g,
+        if on { theme::COLOR_GOLD_BRIGHT } else { theme::COLOR_TEXT_2 });
+}
+
+/// The map's control glyphs: zoom in / out, fit, home, dock / full.
+fn map_icon(p: &egui::Painter, r: egui::Rect, c: egui::Color32, kind: &str) {
+    let s = egui::Stroke::new(1.5_f32, c);
+    let m = r.center();
+    match kind {
+        "+" => { p.hline(r.x_range(), m.y, s); p.vline(m.x, r.y_range(), s); }
+        "\u{2212}" => { p.hline(r.x_range(), m.y, s); }
+        "FIT" => {
+            let k = r.width() * 0.32;
+            for (cx, cy, dx, dy) in [(r.left(), r.top(), 1.0, 1.0), (r.right(), r.top(), -1.0, 1.0),
+                                     (r.left(), r.bottom(), 1.0, -1.0), (r.right(), r.bottom(), -1.0, -1.0)] {
+                let o = egui::pos2(cx, cy);
+                p.line_segment([o, o + egui::vec2(k * dx, 0.0)], s);
+                p.line_segment([o, o + egui::vec2(0.0, k * dy)], s);
+            }
+        }
+        "HOME" => {
+            let pts = vec![egui::pos2(r.left(), m.y), egui::pos2(m.x, r.top()), egui::pos2(r.right(), m.y)];
+            p.add(egui::Shape::line(pts, s));
+            p.add(egui::Shape::line(vec![egui::pos2(r.left() + 2.0, m.y - 1.0), egui::pos2(r.left() + 2.0, r.bottom()),
+                egui::pos2(r.right() - 2.0, r.bottom()), egui::pos2(r.right() - 2.0, m.y - 1.0)], s));
+        }
+        _ => {
+            // Dock / full: a window with its lower band.
+            p.rect_stroke(r, 1.0, s);
+            p.hline(r.x_range(), r.top() + r.height() * 0.62, s);
+        }
+    }
+}
+
+/// CONTESTED (C7) verdict line: your FRIEND mark, and the list it's on.
+fn contested_reason(src: &str, marked_at: Option<f64>) -> String {
+    let when = marked_at.map(|t| {
+        use chrono::TimeZone;
+        chrono::Local.timestamp_opt(t as i64, 0).single()
+            .map(|d| format!(" on {}", d.format("%Y-%m-%d"))).unwrap_or_default()
+    }).unwrap_or_default();
+    format!("{}you marked it FRIEND{}; it is on {}", CONTESTED_PREFIX, when, src)
+}
+
+/// An inspector fact: a dim key column, the value wrapping beside it.
+/// "today 16:21" / "yesterday 09:02" / "12 Sep 16:21".
+fn day_words(at: f64, now: f64) -> String {
+    use chrono::TimeZone;
+    let (Some(d), Some(n)) = (chrono::Local.timestamp_opt(at as i64, 0).single(),
+                              chrono::Local.timestamp_opt(now as i64, 0).single()) else { return String::new() };
+    let days = (n.date_naive() - d.date_naive()).num_days();
+    match days {
+        0 => d.format("today %H:%M").to_string(),
+        1 => d.format("yesterday %H:%M").to_string(),
+        _ => d.format("%-d %b %H:%M").to_string(),
+    }
+}
+
+/// 148003 → "148,003".
+fn group_digits(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push(','); }
+        out.push(c);
+    }
+    out
+}
+
+/// An alert line split for the dock (board C): "[T1554] BINARY-SWAP: ExampleApp.exe
+/// in a protected folder was replaced … (C:\…) — sha256 …" → ("BINARY-SWAP",
+/// "ExampleApp.exe in a protected folder was replaced …"). Lines without a
+/// detection name keep their words whole.
+fn event_head(msg: &str) -> (String, String) {
+    let m = msg.trim();
+    let m = match m.strip_prefix('[') { Some(r) => r.split_once("] ").map(|(_, x)| x).unwrap_or(m), None => m };
+    if let Some((h, rest)) = m.split_once(": ") {
+        let h = h.trim();
+        if !h.is_empty() && h.len() <= 28 && h.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-' || c == ' ' || c == '/') {
+            let rest = rest.split(" (").next().unwrap_or(rest);
+            let rest = rest.split(" \u{2014} ").next().unwrap_or(rest);
+            return (h.to_string(), rest.trim().to_string());
+        }
+    }
+    (String::new(), m.to_string())
+}
+
+/// The dashboard's 30-minute rate history (board B): one point per 30 s
+/// (the mean and the peak of the per-second rate) with the bytes sent so far,
+/// for "data out" per hour. Bounded to 60 points.
+#[derive(Default)]
+struct RateTrend {
+    /// (time, mean /s, peak /s, bytes sent so far)
+    points: VecDeque<(f64, f32, f32, u64)>,
+    /// The point being filled: (sum, samples, peak).
+    cur:    (f32, u32, f32),
+}
+
+const TREND_POINTS: usize = 60;
+const TREND_STEP: u32 = 30;
+
+impl RateTrend {
+    fn push_second(&mut self, now: f64, rate: f32, bytes_out: u64) {
+        self.cur.0 += rate;
+        self.cur.1 += 1;
+        self.cur.2 = self.cur.2.max(rate);
+        if self.cur.1 >= TREND_STEP {
+            self.points.push_back((now, self.cur.0 / self.cur.1 as f32, self.cur.2, bytes_out));
+            while self.points.len() > TREND_POINTS { self.points.pop_front(); }
+            self.cur = (0.0, 0, 0.0);
+        }
+    }
+    /// Means, oldest first; the point being filled is the newest.
+    fn series(&self) -> Vec<f32> {
+        let mut v: Vec<f32> = self.points.iter().map(|p| p.1).collect();
+        if self.cur.1 > 0 { v.push(self.cur.0 / self.cur.1 as f32); }
+        v
+    }
+    fn peak(&self) -> f32 { self.points.iter().map(|p| p.2).fold(self.cur.2, f32::max) }
+    /// Bytes sent per hour over the window (None for the first 90 s).
+    fn out_per_hour(&self, now: f64, bytes_out: u64) -> Option<f64> {
+        let (t0, b0) = self.points.front().map(|p| (p.0, p.3))?;
+        let span = now - t0;
+        (span >= 60.0).then(|| bytes_out.saturating_sub(b0) as f64 / span * 3600.0)
+    }
+}
+
+/// "ONE", "TWO" … for the hero's title (numbers above nine stay digits).
+fn number_word(n: usize) -> String {
+    ["ZERO", "ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT", "NINE"]
+        .get(n).map(|s| s.to_string()).unwrap_or_else(|| n.to_string())
+}
+
+/// What the dashboard's undo toast says after the hero's action ran.
+fn undo_words(a: &Action) -> (String, String) {
+    match a {
+        Action::Freeze { name, .. } => (format!("{} is frozen", name), "It can't send or receive until you thaw it. Logged in History.".into()),
+        Action::BlockIp(ip) => (format!("Block requested for {}", ip), "Once the rule is in, nothing here can reach it \u{2014} the result is in ALERTS. Logged in History.".into()),
+        Action::MarkFriend(ip) => (format!("{} is a friend", ip), "Your mark overrides ThoughtSlayer. Logged in History.".into()),
+        Action::MarkFoe(ip) => (format!("{} is a foe", ip), "Flagged from now on. Logged in History.".into()),
+        Action::Thaw { name, .. } => (format!("{} is thawed", name), "It runs and reaches the network again. Logged in History.".into()),
+        other => (format!("{} \u{2014} done", other.label()), "Logged in History.".into()),
+    }
+}
+
+/// The hero's note under its action (board B: "Freezing is undoable · nothing else changes").
+fn action_note(a: &Action) -> String {
+    let doing = match a {
+        Action::Freeze { .. } => "Freezing", Action::Thaw { .. } => "Thawing", Action::BlockIp(_) => "Blocking",
+        Action::UnblockIp(_) => "Unblocking", Action::MarkFriend(_) | Action::MarkFoe(_) => "Marking",
+        Action::Dismiss { .. } | Action::KeepWatching(_) => "Closing it", Action::RestartAsAdmin => "Restarting",
+        Action::UpdateLists => "Updating the lists", Action::ArmDeception => "Arming the decoys",
+        _ => "",
+    };
+    match (a.risk(), doing) {
+        (ac::Risk::Safe, _) => "Only looks \u{00B7} nothing changes".into(),
+        (_, "") => "Asks before it changes anything".into(),
+        (ac::Risk::Undoable, d) => format!("{} is undoable \u{00B7} nothing else changes", d),
+        (ac::Risk::Confirm, "Freezing") => "Freezing is undoable \u{00B7} nothing else changes".into(),
+        (ac::Risk::Confirm, d) => format!("{} asks first \u{00B7} nothing else changes", d),
+    }
+}
+
+/// What the block confirm is about.
+#[derive(Clone, Debug)]
+enum BlockTarget {
+    Address(String),
+    /// `more`: other files running under the same name (two installs, or a
+    /// copy): "Block every connection from X" means all of them.
+    Program { name: String, path: String, more: Vec<String> },
+}
+
+/// The open block confirm (board F).
+#[derive(Clone, Debug)]
+struct BlockConfirm {
+    target:    BlockTarget,
+    /// "Remove the block automatically after 1 hour".
+    auto_lift: bool,
+}
+
+/// A block to take away later (persisted in data/timed_unblocks.json).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct TimedLift {
+    /// UNIX seconds.
+    at:      f64,
+    ip:      Option<String>,
+    /// (name, path)
+    program: Option<(String, String)>,
+    /// The block itself ends when the app closes, so this promise does too.
+    #[serde(default)]
+    temporary: bool,
+}
+
+/// Bound on pending timed lifts.
+const MAX_TIMED_LIFTS: usize = 64;
+
+/// "a, b and c" / "a, b, c and 4 more".
+fn list_words(items: &[String], max: usize) -> String {
+    match items.len() {
+        0 => String::new(),
+        1 => items[0].clone(),
+        n if n <= max => format!("{} and {}", items[..n - 1].join(", "), items[n - 1]),
+        n => format!("{} and {} more", items[..max].join(", "), n - max),
+    }
+}
+
+/// Hold's glyph: two upright bars, `left_center` at the first bar's left.
+fn paint_hold_glyph(p: &egui::Painter, left_center: egui::Pos2, col: egui::Color32) {
+    for dx in [0.0, 5.0] {
+        p.rect_filled(egui::Rect::from_min_size(left_center + egui::vec2(dx, -4.5), egui::vec2(2.5, 9.0)), 0.5, col);
+    }
+}
+
+fn insp_kv(ui: &mut egui::Ui, k: &str, v: &str) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let (r, _) = ui.allocate_exact_size(egui::vec2(96.0, 18.0), egui::Sense::hover());
+        let g = ui.painter().layout_no_wrap(k.to_string(), theme::mono(theme::FS_SM), theme::COLOR_TEXT_DIM);
+        ui.painter().galley(egui::pos2(r.left(), r.center().y - g.size().y / 2.0), g, theme::COLOR_TEXT_DIM);
+        ui.add(egui::Label::new(egui::RichText::new(v).font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT)).wrap());
+    });
+}
 
 // ── Geo map support types ──────────────────────────────────────────
 
@@ -1516,6 +2581,8 @@ struct MapNode {
     focused: bool,
     focus_conns: usize,
     focus_bps: f32,
+    /// Unix time it was last seen (now, for a live one): the map's time window.
+    last_seen: f64,
 }
 
 /// Packets drawn along a live arc and their speed, from its traffic (G8):
@@ -1814,9 +2881,12 @@ impl ThoughtSlayerApp {
         }
         if let Some(tab) = parts.next() {
             if tab.trim() == "menu" && self.view == MainView::Map { self.preview_map_menu = true; }
+            if self.view == MainView::Map {
+                self.preview_map_row = spec.split(':').find_map(|p| p.trim().strip_prefix("row=")?.parse().ok());
+            }
             self.bottom_tab = match tab.trim() {
                 "alerts" => BottomTab::Alerts, "incidents" => BottomTab::Incidents,
-                "log" => BottomTab::Log, "map" => BottomTab::Map, "graph" => BottomTab::Graph,
+                "log" => BottomTab::Log, "graph" => BottomTab::Graph,
                 "timeline" => BottomTab::Timeline, "devices" => BottomTab::Devices,
                 "policy" => BottomTab::Policy,
                 "exposure" => BottomTab::Exposure,
@@ -1833,7 +2903,39 @@ impl ThoughtSlayerApp {
         if third == Some("unfold") { self.table.preview_unfold = true; }
         // monitor:<tab>:menu — show a program header's hover card + menu.
         if third == Some("menu") { self.table.preview_menu = true; }
+        // monitor:<tab>:inspect — open the inspector on the first settled
+        // public connection; :blockask also opens its block confirm;
+        // :rowmenu draws that row's right-click menu.
+        if matches!(third, Some("inspect" | "blockask" | "rowmenu" | "explain")) { self.table.preview_inspect = true; }
+        if third == Some("explain") { self.table.preview_explain = true; }
+        if third == Some("blockask") { self.table.preview_ask = true; }
+        if third == Some("rowmenu") { self.table.preview_row_menu = true; }
         if third == Some("case") { self.preview_case = true; }
+        // …:inspect=<program> / …:case=<program> — the same, for that program.
+        if let Some(p) = spec.split(':').find_map(|p| p.trim().strip_prefix("inspect=")) {
+            self.table.preview_inspect = true;
+            self.table.preview_inspect_proc = Some(p.to_string());
+        }
+        // …:replay=<minutes ago> — MONITOR replaying that moment (G7).
+        if let Some(m) = spec.split(':').find_map(|p| p.trim().strip_prefix("replay=")).and_then(|v| v.parse::<f64>().ok()) {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+            // Applied 10 s into the run (a moment of this run: earlier preview
+            // runs end before the log's autosave, so they leave nothing behind).
+            self.preview_replay = Some((t + 10.0, m * 60.0));
+            // expand / inspect wait for the replayed rows (a live row would use them up first).
+            self.table.preview_wait_replay = true;
+        }
+        if spec.split(':').any(|p| p.trim() == "away") {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+            self.preview_away_until = Some(t + 25.0);
+        }
+        if let Some(px) = spec.split(':').find_map(|p| p.trim().strip_prefix("insp-scroll=")).and_then(|v| v.parse::<f32>().ok()) {
+            self.preview_insp_scroll = Some(px);
+        }
+        if let Some(p) = spec.split(':').find_map(|p| p.trim().strip_prefix("case=")) {
+            self.preview_case = true;
+            self.preview_case_proc = Some(p.to_string());
+        }
         // actions:confirm — open the first ask-first action (shows its blast radius).
         if self.view == MainView::Actions && spec.trim().ends_with(":confirm") { self.action_view.preview_confirm = true; }
         // …:clipper — the P3 banner with a sample swap (the harness must never
@@ -1846,6 +2948,32 @@ impl ThoughtSlayerApp {
                 name: "updater32.exe".into(), path: r"C:\Users\you\AppData\Roaming\svc\updater32.exe".into(),
                 publisher: String::new(), shown_at: now, note: None,
             });
+        }
+        // I-1: a sample paste trap (no clipboard is read or written).
+        if spec.split(':').any(|p| p.trim() == "paste") {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+            self.paste_banner = Some(PasteBanner { does: "downloads or unscrambles a script and runs it",
+                name: "chrome.exe".into(), hash: 0, shown_at: now, note: None });
+        }
+        // Board G states: …:wakingup (first run), …:limited (the chip's panel),
+        // …:degraded (Protection's "Why?"), …:filter=<tag> (an empty filter).
+        if spec.split(':').any(|p| p.trim() == "wakingup") { self.first_run = true; }
+        if spec.split(':').any(|p| p.trim() == "limited") { self.limited_open = Some(egui::pos2(1290.0, 40.0)); self.limited_just_opened = true; }
+        if spec.split(':').any(|p| p.trim() == "degraded") { self.degraded_open = true; }
+        if let Some(t) = spec.split(':').find_map(|p| p.trim().strip_prefix("filter=")) { self.table.filter = FilterMode::from_tag(t); }
+        // …:toasts — an incident toast and a calm one (sample words).
+        if spec.split(':').any(|p| p.trim() == "toasts") {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+            self.push_toast("[T1554] BINARY-SWAP: ExampleApp.exe's file was swapped. The new file is unsigned and it's talking to new servers.",
+                theme::SEV_CRITICAL, now);
+            self.push_toast("New program: pwsh.exe 7.4 talked for the first time.", theme::COLOR_TEXT_2, now + 30.0);
+        }
+        // …:undotoast — an undo toast as an action leaves it (sample words;
+        // its Undo points at no record, so it changes nothing).
+        if spec.split(':').any(|p| p.trim() == "undotoast") {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+            self.push_undo_toast("ExampleApp.exe is frozen".into(),
+                "It can't send or receive until you thaw it. Logged in History.".into(), u64::MAX, now + 30.0);
         }
         // …:capture — the P4 status-bar chips with sample users (the harness
         // never turns on a real microphone or camera).
@@ -1882,6 +3010,11 @@ impl ThoughtSlayerApp {
         if spec.split(':').any(|p| p.trim() == "check") { self.preview_check = true; }
         // actions:rdns-off — switch hostname lookups off mid-session (proof run).
         if spec.split(':').any(|p| p.trim() == "rdns-off") { self.preview_rdns_off = true; }
+        // actions:inspect[-gone] — Inspect from the Action Center (live / ended).
+        if spec.split(':').any(|p| p.trim() == "inspect") { self.preview_inspect = Some(true); }
+        if spec.split(':').any(|p| p.trim() == "inspect-gone") { self.preview_inspect = Some(false); }
+        // soak — a long unattended run: every alert goes to soak_alerts.tsv.
+        if spec.split(':').any(|p| p.trim() == "soak") { self.preview_soak = Some(0); }
         // monitor:exposure:door — the close-door confirmation for File and
         // Printer Sharing, and device discovery shown as closed on public
         // networks. Display data only: no firewall rule is touched.
@@ -1917,6 +3050,10 @@ impl ThoughtSlayerApp {
         if self.view == MainView::Actions && spec.split(':').any(|p| p.trim() == "tools") { self.action_view.show_tools_tab(); }
         // …:tall — a tall bottom panel (the harness can't drag the divider).
         if spec.split(':').any(|p| p.trim() == "tall") { self.bottom_panel_h = 620.0; }
+        // A MONITOR tab named in the spec opens the dock so it shows.
+        // A named dock tab opens the dock ("monitor:-:inspect" keeps it folded).
+        if self.view == MainView::Monitor && spec.split(':').nth(1).map_or(false, |t| matches!(t.trim(),
+            "alerts" | "incidents" | "log" | "graph" | "timeline" | "devices" | "policy" | "exposure")) { self.dock_open = true; }
         // (…:closed — the closed sample only, no confirmation.)
         if spec.split(':').any(|p| p.trim() == "door" || p.trim() == "closed") {
             use crate::core::door_fix::{Scope, Target};
@@ -1954,7 +3091,19 @@ impl ThoughtSlayerApp {
                 live: true, since: now - 40.0, shown_at: now, reason: "its first session on this computer (preview sample)".into(), note: None,
             });
         }
-        self.boot.force_done();
+        // …:palette=<query> — the command palette open; …:closeprompt — the X's question.
+        if let Some(q) = spec.split(':').find_map(|p| p.trim().strip_prefix("palette=")) { self.palette.open_with(q); }
+        if spec.split(':').any(|p| p.trim() == "palette") { self.palette.open_with(""); }
+        if spec.split(':').any(|p| p.trim() == "closeprompt") { self.close_prompt = true; }
+        // …:intro=<seconds> — hold the intro at that moment (screenshots);
+        // …:intro=play — let it play in real time (the motion itself);
+        // every other spec skips it so the requested screen shows at once.
+        let intro = spec.split(':').find_map(|p| p.trim().strip_prefix("intro="));
+        match (intro, intro.and_then(|v| v.parse::<f32>().ok())) {
+            (_, Some(t)) => self.boot.hold_at(t),
+            (Some("play"), None) => {}
+            _ => self.boot.force_done(),
+        }
     }
 
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -2006,11 +3155,28 @@ impl ThoughtSlayerApp {
         // Load persisted connection log and stats; fall back to empty on first run.
         let session_path = data_dir.join("thoughtslayer_state.json");
         let (conn_log, loaded_total_seen, loaded_proc_timeline,
-             saved_map_zoom, saved_map_pan_x, saved_map_pan_y, (saved_grouping, saved_folds)) =
+             saved_map_zoom, saved_map_pan_x, saved_map_pan_y, (saved_grouping, saved_folds, saved_close, saved_intro, saved_group_by, saved_columns, saved_intro_mode)) =
             Self::load_session_state(&session_path);
+        let timed_lifts = Self::load_timed_lifts(&data_dir);
         let mut table = ConnectionTable::new();
-        if let Some(g) = saved_grouping { table.grouping = g; }
+        table.trusted = tracker.trusted_programs().map(|t| (t.name.to_lowercase(), t.at)).collect();
+        table.group_by = match (saved_group_by.as_deref(), saved_grouping) {
+            (Some(t), _) => GroupBy::from_tag(t),
+            (None, Some(false)) => GroupBy::None,
+            _ => GroupBy::Program,
+        };
+        if let Some(cols) = saved_columns {
+            let cols: Vec<Column> = cols.iter().filter_map(|t| Column::from_tag(t)).collect();
+            table.columns = crate::ui::connection_table::normalize_columns(&cols);
+        }
         table.group_state = saved_folds;
+        // The session starts when watching does: stamped after the rest of the
+        // setup, connections already open at launch read as an earlier run's
+        // (TIMELINE "Session" dropped them).
+        let session_start = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
         let sniffer = Sniffer::new();
 
         let mut alerts = AlertPanel::new();
@@ -2046,13 +3212,20 @@ impl ThoughtSlayerApp {
             );
         }
 
-        let boot_stats = BootStats {
+        let mut boot_stats = BootStats {
             friend_count:      tracker.friend_count(),
             foe_count:         tracker.foe_count(),
             blocklist_entries: tracker.blocklist_entries(),
             blocklist_lists:   tracker.blocklist_list_count(),
             db_record_count:   conn_log.len(),
+            elevated:          is_elevated,
+            etw_live:          false, // set once ETW starts, below
+            geoip:             geo.city_info().map(|i| i.name()),
+            intel_age_days:    tracker.threat_intel.as_deref().and_then(|t| t.oldest_file_age_days()),
+            // Full (the default) plays the whole intro every launch; Short the short one.
+            short:             saved_intro_mode.as_deref() == Some("short"),
         };
+        let intro_mode = match saved_intro_mode.as_deref() { Some("short") => "short", Some("off") => "off", _ => "full" }.to_string();
 
         // ── System tray ────────────────────────────────────────────
         #[cfg(target_os = "windows")]
@@ -2062,6 +3235,8 @@ impl ThoughtSlayerApp {
         let rule_engine = RuleEngine::new(&data_dir);
         let port_baseline = PortBaselineDetector::new(&data_dir);
         let behavior = BehaviorAnalyzer::new(&data_dir);
+        let prevalence = crate::core::prevalence::Prevalence::new(&data_dir,
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64());
 
         // Active deception — opt-in; armed immediately if the config enables it.
         let mut deception = DeceptionEngine::new(&data_dir.join("deception_config.json"));
@@ -2094,6 +3269,12 @@ impl ThoughtSlayerApp {
                 playbook.enabled_count(), playbook.playbook_count()),
             AlertTag::Info,
         );
+        if let Some(why) = playbook.save_blocked() {
+            alerts.push(
+                format!("SOAR is on safe defaults: {why}. It isn't overwritten \u{2014} restart once it can be read"),
+                AlertTag::Warn,
+            );
+        }
         if policy_enforce_count > 0 {
             alerts.push(
                 format!("Zero-Trust egress ENFORCE on {} process policy(ies) \u{2014} external connections \
@@ -2118,7 +3299,7 @@ impl ThoughtSlayerApp {
         let netpath = NetPathJudge::new(&data_dir);
         let data_dir_for_firsts = data_dir.clone();
         let mut freezer = Freezer::new(&data_dir);
-        freezer.reconcile(ProcessResolver::process_start_unix);
+        freezer.reconcile(ProcessResolver::process_start_unix, crate::core::containment::is_gone);
         let mut identity = IdentityLedger::new(&data_dir);
         identity.prune(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64());
 
@@ -2133,13 +3314,21 @@ impl ThoughtSlayerApp {
         // start (older Windows, missing privilege): the rest of the app is
         // unaffected, just without per-flow byte counts / forward DNS.
         let etw = EtwMonitor::new();
+        boot_stats.etw_live = etw.bytes_on() && etw.dns_on();
         alerts.push(
-            if etw.is_available() {
+            if etw.bytes_on() && etw.dns_on() {
                 "ETW kernel telemetry active \u{2014} per-flow byte counts + forward DNS enabled".to_string()
+            } else if etw.is_available() {
+                // The session runs, but Windows refused a provider (unelevated:
+                // Kernel-Network is refused, DNS-Client accepted). Say exactly what.
+                format!("ETW kernel telemetry partly on \u{2014} {}, {}",
+                    if etw.dns_on() { "forward DNS enabled" } else { "name lookups refused" },
+                    if etw.bytes_on() { "per-flow byte counts enabled".to_string() }
+                    else { format!("per-flow byte counts refused by Windows (error {}; needs Administrator)", etw.network_status()) })
             } else {
                 "ETW kernel telemetry unavailable \u{2014} continuing with poll-only monitoring".to_string()
             },
-            if etw.is_available() { AlertTag::Info } else { AlertTag::Warn },
+            if etw.bytes_on() && etw.dns_on() { AlertTag::Info } else { AlertTag::Warn },
         );
         let etw_pending_bytes: HashMap<ConnectionKey, (u64, u64)> = HashMap::new();
         // Kernel-File sensor (P2/P7): its own session, so file volume never
@@ -2205,8 +3394,18 @@ impl ThoughtSlayerApp {
             title_bar: PhosphorTitleBar::new(),
             table,
             alerts,
-            boot: BootAnimation::new(boot_stats),
-            signal: SignalMeter::new(8),
+            boot: {
+                let mut b = BootAnimation::new(boot_stats);
+                if intro_mode == "off" { b.force_done(); }
+                b
+            },
+            first_run: saved_intro.is_none(),
+            limited_open: None,
+            limited_just_opened: false,
+            degraded_open: false,
+            lists_reminder: 0.0,
+            intro_mode,
+            self_usage: crate::utils::perf::SelfUsage::new(),
             bottom_tab: BottomTab::Alerts,
             view: MainView::Dashboard,
             #[cfg(target_os = "windows")]
@@ -2225,8 +3424,10 @@ impl ThoughtSlayerApp {
             last_sparkline_tick: 0.0,
             blocklist_rx: None,
             inspect_target: None,
+            inspect_proc: None,
             inspect_anchor: None,
             inspect_reposition: false,
+            inspect_return: None,
             map_menu: None,
             guide: FieldGuideView::new(),
             guide_return: None,
@@ -2235,11 +3436,19 @@ impl ThoughtSlayerApp {
             dismissals: Dismissals::default(),
             ac_cache: None,
             preview_map_menu: false,
+            preview_map_row: None,
             preview_map_pick: false,
             preview_case: false,
+            preview_case_proc: None,
+            preview_insp_scroll: None,
+            preview_away_until: None,
+            preview_replay: None,
             preview_remote_started: false,
             preview_check: false,
             preview_rdns_off: false,
+            preview_inspect: None,
+            preview_soak: None,
+            soak_tally: Default::default(),
             preview_freeze: None,
             scan_detector: ScanDetector::new(),
             map_zoom: saved_map_zoom.unwrap_or(1.0),
@@ -2248,10 +3457,25 @@ impl ThoughtSlayerApp {
                 saved_map_pan_y.unwrap_or(0.0),
             ),
             map_show_arcs: true,
-            map_show_mesh: true,
+            map_show_mesh: false,
             map_show_recent: true,
             map_show_exposure: false,
             map_show_trails: false,
+            map_show_foe: true,
+            map_show_pressure: true,
+            map_show_lan: false,
+            map_show_unk: true,
+            map_show_rou: true,
+            map_window: 1,
+            map_brush: None,
+            map_replay: None,
+            map_sel: None,
+            map_pick: None,
+            contest_key: (u64::MAX, u64::MAX),
+            contest_toasted: Default::default(),
+            contained: Vec::new(),
+            contain_lifted: Vec::new(),
+            inherited_told: InheritedTold::default(),
             map_trails: Default::default(),
             map_focus: None,
             map_focus_rates: crate::utils::rate::RateWindow::new(2.0),
@@ -2274,29 +3498,32 @@ impl ThoughtSlayerApp {
             frame_count: 0,
             last_state_save: 0.0,
             last_session_save: 0.0,
-            session_start: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs_f64(),
+            session_start,
             conn_rate_window: VecDeque::new(),
-            rate_history:     VecDeque::new(),
+            rate_trend:       RateTrend::default(),
+            last_action_record: None,
+            bytes_out_total:  0,
             last_rate_sample: 0.0,
             proc_timeline:    loaded_proc_timeline,
-            confirm_clear: false,
+            confirm_clear: None,
             bottom_panel_h: 220.0,
+            dock_open: false,
             log_search: String::new(),
             dash_row_nat: [0.0; 3],
-            dash_nat_total: 0.0,
             last_tray_tip: 0.0,
             records_gen: 0,
             graph_model: None,
-            last_signal_decay: 0.0,
             last_resolver_prune: 0.0,
             data_dir,
             lateral_detector,
             rule_engine,
             port_baseline,
             behavior,
+            prevalence,
+            away: Default::default(),
+            beacons: Default::default(),
+            shape: Default::default(),
+            ghost_seen: Default::default(),
             deception,
             signals,
             correlation,
@@ -2305,6 +3532,7 @@ impl ThoughtSlayerApp {
             exe_hash_cache,
             fw_worker: FirewallWorker::spawn(),
             fw_blocked: HashMap::new(),
+            fw_temporary: Default::default(),
             blocked_rules_started: 0.0,
             blocked_rules_again: false,
             fw_clear_all_confirm: false,
@@ -2316,6 +3544,7 @@ impl ThoughtSlayerApp {
             swap_confirm: HashMap::new(),
             identity,
             motw_cache: HashMap::new(),
+            version_cache: HashMap::new(),
             download_checked: std::collections::HashSet::new(),
             flagged_pids: HashMap::new(),
             flagged_names: HashMap::new(),
@@ -2351,7 +3580,23 @@ impl ThoughtSlayerApp {
             quit_confirmed: false,
             elevate_note: None,
             impact_cache: None,
+            rec_touch_cache: None,
             pending_elevate: false,
+            elev_banner_hidden: false,
+            palette: Default::default(),
+            plate_rects: Vec::new(),
+            timeline_window: 0,
+            timeline_sort: 0,
+            monitor_hold: None,
+            replay_at: None,
+            replay_rows: None,
+            replay_hist: None,
+            close_prompt: false,
+            close_choice: saved_close,
+            close_pick_tray: true,
+            block_confirm: None,
+            timed_lifts,
+            close_remember: false,
             lan,
             etw,
             etw_pending_bytes,
@@ -2360,10 +3605,12 @@ impl ThoughtSlayerApp {
             device_map_at: 0.0,
             secrets: crate::core::secrets_watch::SecretsWatch::new(),
             last_check: crate::core::safety_check::LastCheckStore::new(&data_dir_for_firsts),
-            case_rate: None,
             clip_watch: crate::core::clipboard_guard::ClipboardWatch::spawn(),
+            muzzle_watch: crate::core::muzzle::MuzzleWatch::spawn(),
             clip_guard: crate::core::clipboard_guard::ClipGuard::new(),
             clip_banners: Vec::new(),
+            paste_banner: None,
+            pending_show_window: false,
             capture: crate::core::capture_watch::CaptureWatch::spawn(),
             capture_now: Vec::new(),
             capture_meter: crate::core::capture_watch::UploadMeter::new(),
@@ -2382,14 +3629,23 @@ impl ThoughtSlayerApp {
             door_usage: crate::core::door_usage::DoorUsage::new(&data_dir_for_firsts),
             door_watch_at: 0.0,
             feature_worker: crate::core::feature_switch::FeatureWorker::spawn(),
+            autostart: crate::core::autostart::Autostart::spawn(own_exe_path(), data_dir_for_firsts.clone()),
+            autostart_state: Default::default(),
+            autostart_block: crate::core::autostart::allowed(&own_exe_path()).err(),
+            autostart_read_at: 0.0,
+            autostart_asked: false,
+            own_exe: own_exe_path(),
             geo_updater: crate::core::geo_update::GeoUpdater::new(),
             window_state_saved: String::new(),
+            window_normal: None,
+            net_infra: std::collections::HashSet::new(),
             frame_cap: crate::utils::frame_cap::FrameCap::new(),
             preview_storm: false,
             last_probation_tick: 0.0,
             last_persist_tick: 0.0,
             dns_exfil,
             dns_prov,
+            dns_seed: Some(DnsProvenance::read_windows_cache()),
             dga: DgaDetector::new(),
             exfil,
             kernel,
@@ -2400,6 +3656,7 @@ impl ThoughtSlayerApp {
             blocked_rules: Vec::new(),
             blocked_rules_tick: 0.0,
             blocked_rules_rx: None,
+            blocked_rules_loaded: false,
             alert_events: Vec::new(),
             auto_update_pending,
             dns: DnsResolver::new(rdns_on),
@@ -2496,6 +3753,10 @@ impl ThoughtSlayerApp {
             }
             if self.motw_cache.len() > 20_000 { self.motw_cache.clear(); }
             self.motw_cache.insert(v.path.clone(), (v.motw.clone(), v.created));
+            if let Some(ver) = v.version.clone() {
+                if self.version_cache.len() > 20_000 { self.version_cache.clear(); }
+                self.version_cache.insert(v.path.clone(), ver);
+            }
             // Signer continuity: compare with what this path held before.
             // A file too big / unreadable to hash has no sha256 and is skipped.
             if let Some(h) = v.sha256.as_deref().filter(|_| v.hashed) {
@@ -2526,6 +3787,13 @@ impl ThoughtSlayerApp {
                         self.alert_binary_swap(&v.path, &old_signer, &new_signer, now_unsigned, severity,
                             &old_sha256, &new_sha256, now);
                     }
+                    // Related publisher names: an update, said once in the
+                    // log (no toast, no incident). It used to leave no trace.
+                    LedgerVerdict::Renamed { old_signer, new_signer } => {
+                        self.alerts.push(format!(
+                            "{} was updated and its publisher's name changed: \"{}\" \u{2192} \"{}\". The names are related, so this is recorded as an update, not a swap \u{2014} {}",
+                            crate::core::identity::exe_name(&v.path), old_signer, new_signer, v.path), AlertTag::Info);
+                    }
                     _ => {}
                 }
             } else if !v.hashed && self.swap_confirm.get(&v.path).map_or(false, |p| p.requested) {
@@ -2538,6 +3806,12 @@ impl ThoughtSlayerApp {
                 r.signer = v.signer.clone();
                 r.sig_pending = false;
             }
+            // BROWSER-DEBUG judgements that waited for this verdict.
+            let waiting: Vec<usize> = self.records.iter().enumerate()
+                .filter(|(_, r)| r.process_path == v.path
+                    && crate::utils::net::normalize_ip(&r.key.remote_addr).parse::<std::net::IpAddr>().map_or(false, |a| a.is_loopback()))
+                .map(|(i, _)| i).collect();
+            for i in waiting { self.check_loopback(i, now); }
             // Identity (C3): judge the program against its usual self, and
             // settle name-based trust that was waiting for this verdict.
             self.observe_identity(&v.path, v.signed, &v.signer, now);
@@ -2691,8 +3965,11 @@ impl ThoughtSlayerApp {
             Some(p) => format!("{}|{}", ip, p.to_lowercase()),
             None => ip.to_string(),
         };
-        // A machine-wide block already covers every app.
-        if self.fw_blocked.contains_key(&key) || self.fw_blocked.contains_key(ip) { return false; }
+        // A machine-wide block already covers every app. One that ends with the
+        // app doesn't cover a block you asked for: that one has to stay.
+        let lasting_asked = origin.life() == crate::core::wfp::Life::Persistent;
+        if [key.as_str(), ip].iter().any(|k| self.fw_blocked.contains_key(*k)
+            && !(lasting_asked && self.fw_temporary.contains(*k))) { return false; }
         match program {
             Some(p) => self.fw_worker.submit_for_program(ip, p, origin),
             None => self.fw_worker.submit(FwOp::Block, ip, origin),
@@ -2704,6 +3981,10 @@ impl ThoughtSlayerApp {
     fn drain_firewall(&mut self) {
         let outcomes = self.fw_worker.drain();
         self.apply_fw_outcomes(outcomes);
+        // The rule listing lands whatever tab is open: block / unblock read it.
+        // One listing at start (off-thread) learns the blocks of earlier runs.
+        if self.blocked_rules_rx.is_some() { self.drain_blocked_rules(); }
+        else if !self.blocked_rules_loaded { self.refresh_blocked_rules(now_unix_secs(), false); }
         self.drain_features();
         self.poll_geo_update();
     }
@@ -2728,12 +4009,32 @@ impl ThoughtSlayerApp {
                     else { format!("\u{1F50C} Couldn't turn off {}: {}", feature.label, o.msg) }
                 }
                 Job::Restore { label, .. } => {
+                    if !o.ok {
+                        // The worker couldn't put it back: offer the undo again.
+                        self.action_history.rearm_matching(|u| matches!(u, UndoOp::RestoreFeature { label: l, .. } if l == label));
+                        self.action_history.save_if_dirty();
+                    }
                     if o.ok { format!("\u{1F50C} {} is back as it was", label) }
-                    else { format!("\u{1F50C} Couldn't put {} back: {}", label, o.msg) }
+                    else { format!("\u{1F50C} Couldn't put {} back: {} \u{2014} the undo is still in ACTIONS \u{2192} HISTORY", label, o.msg) }
                 }
             };
             self.alerts.push(msg.clone(), if o.ok { AlertTag::Info } else { AlertTag::Warn });
             self.door_note = Some((msg, o.ok, now));
+        }
+    }
+
+    /// What the Start with Windows worker read back: a change is recorded in
+    /// HISTORY here, with its undo.
+    fn drain_autostart(&mut self) {
+        for o in self.autostart.drain() {
+            self.autostart_state = o.state.clone();
+            let Some(on) = o.asked else { continue };
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+            let what = Action::SetAutostart(on).label();
+            self.action_history.record(now, what.clone(), o.msg.clone(), o.ok, o.ok.then(|| UndoOp::SetAutostart(!on)));
+            self.action_history.save_if_dirty();
+            self.action_view.note = Some((format!("{} \u{2014} {}", what, o.msg), o.ok));
+            self.alerts.push(format!("{}: {}", what, o.msg), if o.ok { AlertTag::Info } else { AlertTag::Warn });
         }
     }
 
@@ -2754,11 +4055,14 @@ impl ThoughtSlayerApp {
                 FwOp::ClearAll => {
                     if o.ok {
                         self.fw_blocked.clear();
+                        self.fw_temporary.clear();
                         for r in &mut self.records { r.blocked = false; }
                     }
                 }
                 FwOp::Block if o.ok => {
                     self.fw_blocked.insert(o.job.target_key(), now);
+                    if crate::core::firewall::is_temporary(&o.msg) { self.fw_temporary.insert(o.job.target_key()); }
+                    else { self.fw_temporary.remove(&o.job.target_key()); }
                     // Per-app blocks only mark that app's rows.
                     let prog = o.job.program.as_ref().map(|p| p.to_lowercase());
                     for r in &mut self.records {
@@ -2776,8 +4080,24 @@ impl ThoughtSlayerApp {
                     // Unblock removes machine-wide AND per-app rules for the IP.
                     let per_app = format!("{}|", ip);
                     self.fw_blocked.retain(|k, _| k != &ip && !k.starts_with(&per_app));
-                    if o.ok {
-                        for r in &mut self.records { if r.key.remote_addr == ip { r.blocked = false; } }
+                    self.fw_temporary.retain(|k| k != &ip && !k.starts_with(&per_app));
+                    // The rows follow the key: with it forgotten nothing else
+                    // would ever clear their mark (a rule deleted outside the
+                    // app left rows reading blocked until they closed).
+                    for r in &mut self.records { if r.key.remote_addr == ip { r.blocked = false; } }
+                }
+                FwOp::UnblockWide => {
+                    // Only the address-wide block goes: rows a per-app block
+                    // still covers stay blocked.
+                    self.fw_blocked.remove(&ip);
+                    self.fw_temporary.remove(&ip);
+                    {
+                        let per_app = format!("{}|", ip);
+                        let apps: Vec<String> = self.fw_blocked.keys()
+                            .filter_map(|k| k.strip_prefix(&per_app).map(str::to_string)).collect();
+                        for r in &mut self.records {
+                            if r.key.remote_addr == ip && !apps.contains(&r.process_path.to_lowercase()) { r.blocked = false; }
+                        }
                     }
                 }
                 _ => {}
@@ -2788,6 +4108,14 @@ impl ThoughtSlayerApp {
                     self.alerts.push(format!("Firewall cleanup: {}", o.msg),
                         if o.ok { AlertTag::Info } else { AlertTag::Warn });
                 }
+                (FwOp::BlockProgram, _) => {
+                    let name = o.job.program.as_deref().map(crate::core::identity::exe_name).unwrap_or_default();
+                    self.alerts.push(format!("Block {}: {}", name, o.msg), tag_ok(o.ok, AlertTag::Info));
+                }
+                (FwOp::UnblockProgram, _) => {
+                    let name = o.job.program.as_deref().map(crate::core::identity::exe_name).unwrap_or_default();
+                    self.alerts.push(format!("Unblock {}: {}", name, o.msg), tag_ok(o.ok, AlertTag::Info));
+                }
                 (FwOp::Jail, _) => {
                     if let Some(p) = &o.job.program { self.freezer.set_jailed(p, o.ok); }
                     self.alerts.push(format!("\u{2744} Network jail: {}", o.msg), tag_ok(o.ok, AlertTag::Info));
@@ -2796,10 +4124,19 @@ impl ThoughtSlayerApp {
                     if let Some(p) = &o.job.program { if o.ok { self.freezer.set_jailed(p, false); } }
                     self.alerts.push(format!("\u{2744} Network jail lifted: {}", o.msg), tag_ok(o.ok, AlertTag::Info));
                 }
-                (FwOp::Unblock, _) => {
+                (FwOp::Unblock | FwOp::UnblockWide, _) => {
                     self.alerts.push(format!("Unblock {}: {}", ip, o.msg), tag_ok(o.ok, AlertTag::Info));
                 }
-                (FwOp::Block, FwOrigin::Manual) | (FwOp::Block, FwOrigin::RuleViewer) => {
+                (FwOp::LiftRules, _) => {
+                    // A jail lifted from the list: a held program no longer has one.
+                    if let Some(base) = o.job.program.as_deref().filter(|_| o.ok) {
+                        let held: Vec<String> = self.freezer.list().iter().map(|f| f.path.clone())
+                            .filter(|p| crate::core::firewall::jail_rule_base(p) == base).collect();
+                        for p in held { self.freezer.set_jailed(&p, false); }
+                    }
+                    self.alerts.push(format!("Unblock {}", o.msg), tag_ok(o.ok, AlertTag::Info));
+                }
+                (FwOp::Block, FwOrigin::Manual) | (FwOp::Block, FwOrigin::RuleViewer) | (FwOp::Block, FwOrigin::ProgramBlock) => {
                     self.alerts.push(format!("Block {}: {}", ip, o.msg), tag_ok(o.ok, AlertTag::Info));
                 }
                 (FwOp::Block, FwOrigin::KickAndBlock { kick_ok, kick_msg }) => {
@@ -2813,8 +4150,19 @@ impl ThoughtSlayerApp {
                     self.soar_audit(&format!("BLOCK ip={} playbook={} result=\"{}\"", ip, pb, o.msg));
                 }
                 (FwOp::Block, FwOrigin::Tripwire) => {
+                    // An automatic block is never for good: it lifts itself in
+                    // an hour (History records the lift, with an undo that
+                    // puts the block back). A repeat hit blocks it again.
+                    // No lift where your own lasting block was left in charge:
+                    // it would be the thing lifted.
+                    let lifts = o.ok && !crate::core::firewall::kept_lasting(&o.msg);
                     self.push_threat_alert(now,
-                        format!("\u{1F6AB} AUTO-BLOCK (tripwire): {} \u{2014} {}", ip, o.msg), tag_ok(o.ok, AlertTag::Foe));
+                        format!("\u{1F6AB} AUTO-BLOCK (tripwire): {} \u{2014} {}{}", ip, o.msg,
+                            if lifts { " \u{2014} lifts itself in 1 hour" } else { "" }), tag_ok(o.ok, AlertTag::Foe));
+                    if lifts {
+                        self.add_timed_lift(TimedLift { at: now + 3600.0, ip: Some(ip.clone()), program: None,
+                            temporary: crate::core::firewall::is_temporary(&o.msg) });
+                    }
                 }
                 (FwOp::Block, FwOrigin::Policy { zero_trust, kick_msg }) => {
                     let label = if *zero_trust { "ZERO-TRUST BLOCK" } else { "AUTO-BLOCK (policy)" };
@@ -2870,6 +4218,7 @@ impl ThoughtSlayerApp {
             if let Ok(rules) = rx.try_recv() {
                 self.blocked_rules = rules;
                 self.blocked_rules_rx = None;
+                self.blocked_rules_loaded = true;
                 // Forget confirmed blocks whose rules are gone — but only those
                 // confirmed BEFORE this listing started (a newer block may simply
                 // not be in it yet).
@@ -2885,6 +4234,7 @@ impl ThoughtSlayerApp {
                 if !gone.is_empty() {
                     for key in &gone {
                         self.fw_blocked.remove(key);
+                        self.fw_temporary.remove(key);
                         let ip = key.split('|').next().unwrap_or(key).to_string();
                         if !self.fw_blocked.keys().any(|k| k.split('|').next() == Some(ip.as_str())) {
                             for r in &mut self.records { if r.key.remote_addr == ip { r.blocked = false; } }
@@ -2907,13 +4257,27 @@ impl ThoughtSlayerApp {
         crate::core::firewall::parse_rule_name(rule).map(|(ip, _)| ip)
     }
 
+    /// Is there an address-wide block on `ip` that stays when the app closes?
+    fn ip_blocked_lasting(&self, ip: &str) -> bool {
+        self.ip_blocked_wide(ip) && !self.fw_temporary.contains(ip)
+    }
+
+    /// Does an address-wide ThoughtSlayer block on `ip` exist — confirmed
+    /// this session, or in the last rule listing (blocks from earlier runs)?
+    fn ip_blocked_wide(&self, ip: &str) -> bool {
+        self.fw_blocked.contains_key(ip) || self.blocked_rules.iter()
+            .any(|r| crate::core::firewall::parse_rule_name(r).map_or(false, |(a, app)| app.is_none() && a == ip))
+    }
+
     // ── Filter presets (F9) ────────────────────────────────────────
 
     fn load_filter_presets(data_dir: &std::path::Path) -> Vec<FilterPreset> {
         let path = data_dir.join("filters.json");
-        match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-            Err(_) => Vec::new(),
+        // Unreadable or unparsable: moved aside (quitting used to write an
+        // empty list over it).
+        match crate::utils::fsx::read_store(&path) {
+            Some(text) => serde_json::from_str(&text).unwrap_or_else(|_| { crate::utils::fsx::quarantine(&path); Vec::new() }),
+            None => Vec::new(),
         }
     }
 
@@ -3006,8 +4370,10 @@ impl ThoughtSlayerApp {
         use std::fmt::Write as FmtWrite;
 
         // Same filter/search AND on-screen sort order as the live table.
-        let rows: Vec<&ConnectionRecord> = self.table.display_order(&self.records)
-            .into_iter().map(|i| &self.records[i]).collect();
+        // "The rows you see": a replayed moment or held rows, not the live list.
+        let shown: Vec<ConnectionRecord> = self.shown_rows().to_vec();
+        let rows: Vec<&ConnectionRecord> = self.table.display_order(&shown, &self.dns_cache)
+            .into_iter().map(|i| &shown[i]).collect();
 
         let now_ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3084,13 +4450,16 @@ impl ThoughtSlayerApp {
     fn load_session_state(
         path: &std::path::Path,
     ) -> (ConnectionLog, u64, HashMap<String, (f64, f64)>, Option<f32>, Option<f32>, Option<f32>,
-          (Option<bool>, HashMap<String, bool>)) {
+          (Option<bool>, HashMap<String, bool>, Option<bool>, Option<String>, Option<String>, Option<Vec<String>>, Option<String>)) {
         let log = ConnectionLog::load(path).unwrap_or_else(ConnectionLog::new);
 
         let meta_path = path.with_extension("meta.json");
-        if let Ok(data) = std::fs::read_to_string(&meta_path) {
-            if let Ok(s) = serde_json::from_str::<SessionMeta>(&data) {
-                let table = (s.monitor_grouping, s.monitor_folds);
+        if let Some(data) = crate::utils::fsx::read_store(&meta_path) {
+            let parsed = serde_json::from_str::<SessionMeta>(&data);
+            // Unparsable: kept aside, not silently replaced by the next save.
+            if parsed.is_err() { crate::utils::fsx::quarantine(&meta_path); }
+            if let Ok(s) = parsed {
+                let table = (s.monitor_grouping, s.monitor_folds, s.close_to_tray, s.intro_seen, s.monitor_group_by, s.monitor_columns, s.intro_mode);
                 // Only restore the view if it was saved in the lon/lat format;
                 // an old pixel-pan file falls back to centering on HOME.
                 return match (s.map_center_lon, s.map_center_lat) {
@@ -3099,7 +4468,7 @@ impl ThoughtSlayerApp {
                 };
             }
         }
-        (log, 0, HashMap::new(), None, None, None, (None, HashMap::new()))
+        (log, 0, HashMap::new(), None, None, None, (None, HashMap::new(), None, None, None, None, None))
     }
 
     /// Save session state to disk.  Called every 30 s and on exit.
@@ -3118,8 +4487,13 @@ impl ThoughtSlayerApp {
             map_pan_y:     None,
             map_center_lon: Some(self.map_center.x),
             map_center_lat: Some(self.map_center.y),
-            monitor_grouping: Some(self.table.grouping),
+            monitor_grouping: Some(self.table.group_by != GroupBy::None),
+            monitor_group_by: Some(self.table.group_by.tag().to_string()),
+            monitor_columns: Some(self.table.columns.iter().map(|c| c.tag().to_string()).collect()),
             monitor_folds: self.table.group_state.clone(),
+            close_to_tray: self.close_choice,
+            intro_seen: Some(env!("CARGO_PKG_VERSION").to_string()),
+            intro_mode: Some(self.intro_mode.clone()),
         };
         if let Ok(json) = serde_json::to_string(&meta) {
             crate::utils::fsx::write_atomic_later(&meta_path, json.into_bytes());
@@ -3138,6 +4512,7 @@ impl ThoughtSlayerApp {
         self.save_filter_presets();
         self.port_baseline.flush();
         self.behavior.flush();
+        self.prevalence.flush();
         self.dns_prov.flush();
         self.ledger.flush();
         self.identity.flush();
@@ -3207,9 +4582,581 @@ impl ThoughtSlayerApp {
         std::process::exit(0);
     }
 
+    /// What the intro ends on: the live posture, in words.
+    fn boot_verdict(&mut self) -> BootVerdict {
+        let p = self.posture();
+        let foe = self.records.iter().any(|r| r.classification == Classification::Foe);
+        let cases = self.action_cases();
+        let open: Vec<&Case> = cases.iter().filter(|c| !self.dismissals.hides(c)).collect();
+        let (head, sub) = match p {
+            Posture::ActNow => {
+                let n = open.len().max(1);
+                (format!("\u{25C6} {} THING{} NEED{} YOU", n, if n == 1 { "" } else { "S" }, if n == 1 { "S" } else { "" }),
+                 open.first().map(|c| c.title.clone()).unwrap_or_else(|| "A connection goes to an address on your foe list or a threat list.".into()))
+            }
+            Posture::Look => ("\u{25B2} TAKE A LOOK".to_string(),
+                 open.first().map(|c| c.title.clone()).unwrap_or_else(|| "A detection is waiting in the alerts.".into())),
+            Posture::AllClear if !self.is_elevated => ("\u{25CF} WATCHING".to_string(),
+                 "Nothing needs you. Firewall control is off until you restart as admin; everything else is live.".to_string()),
+            Posture::AllClear => ("\u{25CF} ALL CLEAR".to_string(),
+                 format!("{} conversations, nothing needs you.", self.records.len())),
+        };
+        BootVerdict { head, sub, color: p.color(), foe }
+    }
+
+    /// The posture rule (same as the dashboard verdict has always used).
+    fn posture(&self) -> Posture {
+        let foe = self.records.iter().any(|r| r.classification == Classification::Foe);
+        if foe || self.correlation.multistage_count() > 0 { Posture::ActNow }
+        else if self.correlation.len() > 0 || self.alerts.threat_count() > 0 { Posture::Look }
+        else { Posture::AllClear }
+    }
+
+    /// Everything the command palette can find right now. Programs, addresses
+    /// and guide entries are listed only once you type, so the list stays short.
+    fn palette_items(&mut self) -> Vec<crate::ui::palette::Item<PaletteCmd>> {
+        use crate::ui::palette::{Glyph, Group, Item};
+        let words = self.palette.words();
+        let typed = !words.is_empty();
+        let hit = |s: &str| { let s = s.to_lowercase(); words.iter().all(|w| s.contains(w.as_str())) };
+        let mut out: Vec<Item<PaletteCmd>> = Vec::new();
+        let it = |group, glyph, label: String, sub: String, hint: &str, keys: &str, cmd| Item {
+            group, glyph, label, sub, hint: hint.to_string(), keys: keys.to_string(), cmd, details: None };
+        let gold = theme::P_PHOSPHOR;
+        let t2 = theme::COLOR_TEXT_2;
+
+        // Typed commands (G6): "<verb> <program or address>". Each becomes
+        // the same action the MONITOR menus run — a block still asks first,
+        // a freeze or a trust is undoable — shown before it runs.
+        if words.len() >= 2 {
+            out.extend(self.palette_commands(&words));
+        }
+
+        // Actions: what needs you first, then the tools.
+        let cases = self.action_cases();
+        for c in cases.iter().filter(|c| !self.dismissals.hides(c)).take(8) {
+            let m = if c.concern >= field_guide::Concern::High { theme::Mark::Foe } else { theme::Mark::Unknown };
+            out.push(it(Group::Actions, Glyph::Mark(m), format!("Review: {}", c.title), String::new(),
+                "Actions", "case incident needs review", PaletteCmd::Case(c.id.clone())));
+        }
+        out.push(it(Group::Actions, Glyph::Text("\u{25CE}", gold), "Is my computer OK?".into(),
+            "\u{00B7} run the safety check".into(), "Actions", "safety check ok status", PaletteCmd::Check));
+        let age = self.tracker.threat_intel.as_deref().and_then(|t| t.oldest_file_age_days());
+        let lists_sub = if self.blocklist_rx.is_some() { "\u{00B7} updating now".to_string() }
+            else { age.map(|d| format!("\u{00B7} {:.0} days old", d)).unwrap_or_else(|| "\u{00B7} none loaded".into()) };
+        out.push(it(Group::Actions, Glyph::Text("\u{21BB}", gold), "Update the threat lists".into(), lists_sub,
+            "", "update threat lists intel blocklist download", PaletteCmd::UpdateLists));
+        out.push(it(Group::Actions, Glyph::Text("\u{21BB}", t2), "Reload threat intel from disk".into(),
+            "\u{00B7} lists, policies, honeypot rules".into(), "", "reload intel policies", PaletteCmd::ReloadIntel));
+        out.push(it(Group::Actions, Glyph::Text("\u{2193}", t2), "Export the connection list".into(),
+            "\u{00B7} CSV in the data folder".into(), "", "export csv save", PaletteCmd::Export));
+        // Saved MONITOR filters (the bar keeps to board C; they live here).
+        for (i, p) in self.filter_presets.iter().enumerate() {
+            let what = [FilterMode::from_tag(&p.filter_mode).label().to_lowercase(), p.search.clone()]
+                .into_iter().filter(|s| !s.is_empty() && s != "all").collect::<Vec<_>>().join(" \u{00B7} ");
+            out.push(it(Group::Actions, Glyph::Text("\u{2315}", gold), format!("Filter: {}", p.name),
+                if what.is_empty() { String::new() } else { format!("\u{00B7} {}", what) },
+                "Monitor", "preset filter saved search", PaletteCmd::Preset(i)));
+        }
+        if typed {
+            for (i, p) in self.filter_presets.iter().enumerate() {
+                out.push(it(Group::Actions, Glyph::Text("\u{00D7}", t2), format!("Delete filter: {}", p.name), String::new(),
+                    "", "preset filter delete remove", PaletteCmd::DeletePreset(i)));
+            }
+        }
+        out.push(it(Group::Actions, Glyph::Text("+", t2), "Save the Monitor's filter as a preset".into(),
+            "\u{00B7} chips and search, by name".into(), "", "preset filter save search", PaletteCmd::SavePreset));
+        let decoy = self.deception.is_enabled();
+        out.push(it(Group::Actions, Glyph::Text("\u{25C6}", theme::COLOR_INBOUND),
+            if decoy { "Disarm the decoy ports".into() } else { "Arm the decoy ports".into() },
+            "\u{00B7} tripwires nothing legitimate touches".into(), "", "decoy deception honeyport tripwire canary",
+            PaletteCmd::ToggleDecoy));
+        let soar = self.playbook.is_armed();
+        out.push(it(Group::Actions, Glyph::Text("\u{25B6}", t2),
+            if soar { "Disarm the response playbooks".into() } else { "Arm the response playbooks".into() },
+            "\u{00B7} SOAR, dry-run unless you edit them".into(), "", "soar playbook response automate",
+            PaletteCmd::ToggleSoar));
+        if !self.is_elevated {
+            out.push(it(Group::Actions, Glyph::Text("\u{25B2}", theme::SEV_MEDIUM), "Restart as Administrator".into(),
+                "\u{00B7} turns on block, cut and every program name".into(), "", "admin elevate administrator uac",
+                PaletteCmd::RestartAdmin));
+            if self.elev_banner_hidden {
+                out.push(it(Group::Actions, Glyph::Text("\u{25B2}", t2), "Show the Watching-only banner".into(),
+                    String::new(), "", "banner limited", PaletteCmd::ShowBanner));
+            }
+        }
+
+        // Programs and addresses that match what you typed.
+        if typed {
+            let mut progs: std::collections::BTreeMap<String, (usize, Classification, bool)> = Default::default();
+            let mut addrs: std::collections::BTreeMap<String, (String, String, Classification)> = Default::default();
+            for r in &self.records {
+                if !r.process_name.is_empty() && hit(&r.process_name) {
+                    let e = progs.entry(r.process_name.clone()).or_insert((0, Classification::Unknown, true));
+                    e.0 += 1;
+                    if r.classification == Classification::Foe || (r.classification == Classification::Friend && e.1 != Classification::Foe) {
+                        e.1 = r.classification;
+                    }
+                    e.2 &= r.evidence.routine;
+                }
+                let ip = &r.key.remote_addr;
+                if !ip.is_empty() && ip != "*" && ip != "0.0.0.0"
+                    && (hit(ip) || hit(&r.geo.country_name) || hit(&r.process_name)) && addrs.len() < 12 {
+                    addrs.entry(ip.clone()).or_insert((r.process_name.clone(), r.geo.country_code.clone(), r.classification));
+                }
+            }
+            for (name, (n, cls, routine)) in progs.into_iter().take(10) {
+                let m = theme::classification_mark(cls, routine);
+                let busiest = self.records.iter().filter(|r| r.process_name == name && !r.key.remote_addr.is_empty() && r.key.protocol != "UDP")
+                    .max_by_key(|r| r.tx_bytes + r.rx_bytes).map(|r| r.key.remote_addr.clone());
+                let mut row = it(Group::Programs, Glyph::Mark(m), name.clone(),
+                    format!("\u{00B7} {} \u{00B7} {} conversation{}", m.word().to_lowercase(), n, if n == 1 { "" } else { "s" }),
+                    "Monitor", "program process", PaletteCmd::Program(name.clone()));
+                row.details = busiest.map(|ip| PaletteCmd::Address(ip, name));
+                out.push(row);
+            }
+            for (ip, (proc_, cc, cls)) in addrs {
+                let m = theme::classification_mark(cls, false);
+                let sub = [cc.as_str(), proc_.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" \u{00B7} ");
+                out.push(it(Group::Addresses, Glyph::Mark(m), ip.clone(),
+                    if sub.is_empty() { String::new() } else { format!("\u{00B7} {}", sub) },
+                    "Inspect", "address ip", PaletteCmd::Address(ip, proc_)));
+            }
+        }
+
+        // Views and MONITOR tabs.
+        for (v, name, keys) in [(MainView::Dashboard, "Dashboard", "home posture"), (MainView::Monitor, "Monitor", "table connections live"),
+                                (MainView::Map, "Map", "world geo where"), (MainView::Actions, "Action Center", "actions history undo tools"),
+                                (MainView::Guide, "Field Guide", "help explain words")] {
+            out.push(it(Group::Views, Glyph::Text("\u{25A6}", t2), name.into(), String::new(), "View", keys, PaletteCmd::View(v)));
+        }
+        let doors = { let (d, _) = self.exposure_doors(); d.iter().filter(|x| x.reach.open_to_others()).count() };
+        for (t, name, sub, keys) in [
+            (BottomTab::Alerts, "Alerts", String::new(), "alert feed firewall rules"),
+            (BottomTab::Incidents, "Incidents", format!("\u{00B7} {}", self.correlation.len()), "kill chain attack"),
+            (BottomTab::Log, "Connection log", format!("\u{00B7} {}", self.conn_log.len()), "history log"),
+            (BottomTab::Graph, "Graph", String::new(), "graph topology"),
+            (BottomTab::Timeline, "Timeline", String::new(), "timeline first seen"),
+            (BottomTab::Devices, "Devices on your network", format!("\u{00B7} {}", self.lan.len()), "lan devices network"),
+            (BottomTab::Policy, "Zero-Trust policies", String::new(), "policy zero trust egress"),
+            (BottomTab::Exposure, "Exposure \u{2014} open doors", format!("\u{00B7} {}", doors), "exposure ports open doors listening"),
+        ] {
+            out.push(it(Group::Views, Glyph::Text("\u{25A6}", t2), name.into(), sub, "Monitor tab", keys, PaletteCmd::Tab(t)));
+        }
+
+        // Field Guide entries (when typing).
+        if typed {
+            for e in field_guide::ENTRIES.iter().filter(|e| hit(e.term) || hit(e.name)).take(8) {
+                out.push(it(Group::Guide, Glyph::Text("?", t2), e.term.to_string(), format!("\u{00B7} {}", e.name),
+                    "F1", "guide explain", PaletteCmd::Guide(e.id)));
+            }
+        }
+        out
+    }
+
+    /// G6: the verb commands for what was typed. The verb is the first word
+    /// (or its first letters); the rest is a program name or an address that
+    /// is live now — nothing runs against something ThoughtSlayer can't see.
+    fn palette_commands(&self, words: &[String]) -> Vec<crate::ui::palette::Item<PaletteCmd>> {
+        use crate::ui::palette::{Glyph, Group, Item};
+        const VERBS: &[&str] = &["block", "inspect", "freeze", "map", "case", "trust", "log", "kick"];
+        let Some(verb) = VERBS.iter().find(|v| v.starts_with(words[0].as_str()) && words[0].len() >= 2) else { return Vec::new() };
+        let target = words[1..].join(" ");
+        let gold = theme::P_PHOSPHOR;
+        palette_verb_items(verb, &target, &self.records, self.is_elevated, |n| self.tracker.program_trust(n).is_some())
+            .into_iter().map(|(label, sub, cmd)| Item {
+                group: Group::Actions, glyph: Glyph::Text("\u{276F}", gold), label, sub: sub.to_string(),
+                hint: "Enter".into(), keys: format!("{} {}", verb, target), cmd: PaletteCmd::Act(cmd), details: None })
+            .collect()
+    }
+
+    fn run_palette(&mut self, cmd: PaletteCmd, ctx: &egui::Context) {
+        match cmd {
+            PaletteCmd::Act(a) => {
+                // Run where the MONITOR's own menus run them.
+                if matches!(a, TableAction::Inspect(..) | TableAction::FindInLog(..)) { self.view = MainView::Monitor; }
+                self.table.pending_actions.push(a);
+            }
+            PaletteCmd::View(MainView::Guide) => self.open_guide(),
+            PaletteCmd::View(v) => self.view = v,
+            PaletteCmd::Tab(t) => { self.view = MainView::Monitor; self.bottom_tab = t; }
+            PaletteCmd::Program(name) => { self.table.search = name; self.view = MainView::Monitor; }
+            PaletteCmd::Address(ip, process) => self.open_inspect(ip, process, None),
+            PaletteCmd::Guide(id) => self.explain(id),
+            PaletteCmd::Case(id) => { self.action_view.select(id); self.view = MainView::Actions; }
+            PaletteCmd::Check => { self.view = MainView::Actions; let t = ctx.input(|i| i.time); self.run_safety_check(t); }
+            PaletteCmd::UpdateLists => if self.blocklist_rx.is_none() { self.start_blocklist_update(); },
+            PaletteCmd::ReloadIntel => self.reload_intel(),
+            PaletteCmd::Export => self.export_connections_csv(),
+            PaletteCmd::ToggleDecoy => self.toggle_deception(),
+            PaletteCmd::ToggleSoar => self.toggle_soar(),
+            PaletteCmd::RestartAdmin => self.pending_elevate = true,
+            PaletteCmd::ShowBanner => self.elev_banner_hidden = false,
+            PaletteCmd::Preset(i) => if let Some(p) = self.filter_presets.get(i) {
+                self.table.filter = FilterMode::from_tag(&p.filter_mode);
+                self.table.search = p.search.clone();
+                self.view = MainView::Monitor;
+            },
+            PaletteCmd::SavePreset => { self.view = MainView::Monitor; self.preset_save_dialog = Some(String::new()); }
+            PaletteCmd::DeletePreset(i) => if i < self.filter_presets.len() {
+                self.filter_presets.remove(i);
+                self.save_filter_presets();
+            },
+        }
+    }
+
+    /// MONITOR's own bar (board C): the verdict chips with live counts, the
+    /// search (with proc: port: cc: org: tokens), Group Program / Remote /
+    /// None, Hold, the column chooser and export.
+    /// The rows MONITOR shows: a replayed moment (G7), a held snapshot, or live.
+    fn shown_rows(&self) -> &[ConnectionRecord] {
+        match (&self.replay_rows, &self.monitor_hold) {
+            (Some((_, _, rows)), _) => rows,
+            (None, Some(held)) => held,
+            (None, None) => &self.records,
+        }
+    }
+
+    fn show_monitor_bar(&mut self, ui: &mut egui::Ui) {
+        type FM = FilterMode;
+        // The chips count what the table shows (a replayed moment too).
+        let rows = self.shown_rows();
+        let count = |f: FM| rows.iter().filter(|r| f.matches(r)).count();
+        let mut chips: Vec<(FM, &str, Option<theme::Mark>, usize, &str)> = vec![
+            (FM::All, "All", None, rows.len(), if self.replay_at.is_some() { "Every connection open at the replayed moment" } else { "Every live connection" }),
+            (FM::FoesOnly, "Foe", Some(theme::Mark::Foe), count(FM::FoesOnly), "Connections to addresses on your foe list or a threat list"),
+            (FM::Unexplained, "Unknown", Some(theme::Mark::Unknown), count(FM::Unexplained), "Not on any list, and the evidence doesn't explain them yet \u{2014} the ones worth a look"),
+            (FM::Routine, "Routine", Some(theme::Mark::Routine), count(FM::Routine), "Explained by their evidence: signed programs talking to the servers they always use"),
+            (FM::FriendsOnly, "Friend", Some(theme::Mark::Friend), count(FM::FriendsOnly), "Addresses and programs you trusted"),
+            (FM::Listening, "Listening", Some(theme::Mark::Listening), count(FM::Listening), "Open doors: programs waiting for others to connect, and sockets with no other end"),
+        ];
+        // Only when there is something to show (they overlap the chips above).
+        let intel_n = count(FM::IntelHits);
+        if intel_n > 0 { chips.push((FM::IntelHits, "Intel hits", None, intel_n, "On a downloaded threat list")); }
+        let pol_n = count(FM::PolicyViolations);
+        if pol_n > 0 { chips.push((FM::PolicyViolations, "Policy", None, pol_n, "Breaks a Zero-Trust policy you set")); }
+        let waiting = self.monitor_hold.as_ref().map(|held| {
+            let was: std::collections::HashSet<&ConnectionKey> = held.iter().map(|r| &r.key).collect();
+            let now: std::collections::HashSet<&ConnectionKey> = self.records.iter().map(|r| &r.key).collect();
+            (now.difference(&was).count(), was.difference(&now).count())
+        });
+
+        let bar = egui::Frame::none().fill(theme::COLOR_BG)
+            .inner_margin(egui::Margin::symmetric(10.0, 5.0));
+        bar.show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(2.0, 4.0);
+                for (f, label, mark, n, tip) in &chips {
+                    let on = self.table.filter == *f;
+                    if theme::chip(ui, on, label, Some(&n.to_string()), *mark).on_hover_text(*tip).clicked() {
+                        self.table.filter = if on && *f != FM::All { FM::All } else { *f };
+                    }
+                }
+                ui.add_space(8.0);
+                // The search field (tokens in the hint, / to jump here).
+                // Room for Group · Hold · columns · export on the right (≈ 470 px).
+                let left = ui.max_rect().right() - ui.next_widget_position().x;
+                let fw = (left - 470.0).clamp(200.0, 420.0);
+                let (fr, _) = ui.allocate_exact_size(egui::vec2(fw, theme::CTRL_H), egui::Sense::hover());
+                let focused = ui.memory(|m| m.has_focus(egui::Id::new("conn_search")));
+                let p = ui.painter();
+                p.rect_filled(fr, 4.0, theme::COLOR_PANEL);
+                p.rect_stroke(fr, 4.0, egui::Stroke::new(1.0_f32, if focused { theme::P_PHOSPHOR } else { theme::COLOR_HAIR }));
+                let ic = egui::pos2(fr.left() + 14.0, fr.center().y);
+                p.circle_stroke(ic - egui::vec2(1.0, 1.0), 4.2, egui::Stroke::new(1.3_f32, theme::COLOR_TEXT_DIM));
+                p.line_segment([ic + egui::vec2(2.2, 2.2), ic + egui::vec2(5.2, 5.2)], egui::Stroke::new(1.3_f32, theme::COLOR_TEXT_DIM));
+                let kg = p.layout_no_wrap("/".into(), theme::mono(theme::FS_XS - 1.0), theme::COLOR_TEXT_2);
+                let kr = egui::Rect::from_min_size(egui::pos2(fr.right() - 8.0 - kg.size().x - 10.0,
+                    fr.center().y - (kg.size().y + 5.0) / 2.0), kg.size() + egui::vec2(10.0, 5.0));
+                theme::paint_kbd(p, kr, kg);
+                let te = egui::Rect::from_min_max(egui::pos2(fr.left() + 28.0, fr.top() + 3.0), egui::pos2(kr.left() - 8.0, fr.bottom() - 3.0));
+                ui.put(te, egui::TextEdit::singleline(&mut self.table.search)
+                    .id(egui::Id::new("conn_search"))
+                    .frame(false)
+                    .font(theme::mono(12.5))
+                    .hint_text(theme::hint("proc:  port:  cc:  org:  or any text"))
+                    .desired_width(te.width()))
+                    .on_hover_text("Any text matches programs, addresses, host names, places, owners and services. \
+                                    proc:chrome  port:443  cc:US  org:google narrow it further; every word must match. \
+                                    Press / to jump here.");
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    // Export the rows you see.
+                    if theme::icon_button(ui, 24.0, true, |p, r, c| {
+                        let s = egui::Stroke::new(1.6_f32, c);
+                        p.line_segment([egui::pos2(r.center().x, r.top()), egui::pos2(r.center().x, r.bottom() - 4.0)], s);
+                        p.line_segment([egui::pos2(r.left() + 2.0, r.center().y - 1.0), egui::pos2(r.center().x, r.bottom() - 4.0)], s);
+                        p.line_segment([egui::pos2(r.right() - 2.0, r.center().y - 1.0), egui::pos2(r.center().x, r.bottom() - 4.0)], s);
+                        p.hline(r.left()..=r.right(), r.bottom(), s);
+                    }).on_hover_text("Export view \u{2014} the rows you see, to a CSV file in the data folder").clicked() {
+                        self.export_connections_csv();
+                    }
+                    // Choose columns.
+                    let cols_resp = theme::icon_button(ui, 24.0, true, |p, r, c| {
+                        let s = egui::Stroke::new(1.5_f32, c);
+                        let b = egui::Rect::from_min_max(egui::pos2(r.left(), r.top() + 1.0), egui::pos2(r.right(), r.bottom() - 1.0));
+                        p.rect_stroke(b, 0.0, s);
+                        let x1 = b.left() + b.width() * 0.375;
+                        let x2 = b.left() + b.width() * 0.625;
+                        p.vline(x1, b.y_range(), s);
+                        p.vline(x2, b.y_range(), s);
+                    }).on_hover_text("Choose columns");
+                    let pop = egui::Id::new("mon_columns");
+                    if cols_resp.clicked() { ui.memory_mut(|m| m.toggle_popup(pop)); }
+                    egui::popup::popup_below_widget(ui, pop, &cols_resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                        ui.set_width(260.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        theme::menu_title(ui, "columns");
+                        for &c in Column::all() {
+                            let on = self.table.columns.contains(&c);
+                            let key = if c.required() { "always" } else { "" };
+                            let r = theme::menu_item(ui, if on { "\u{25A0}" } else { "\u{25A1}" }, c.label(), key, false, !c.required())
+                                .on_hover_text(c.tooltip());
+                            if r.clicked() { self.table.set_column(c, !on); }
+                        }
+                        theme::menu_sep(ui);
+                        if theme::menu_item(ui, "\u{21BA}", "Reset to the usual columns", "", false, true).clicked() {
+                            self.table.columns = Column::defaults();
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                    });
+                    // Hold: stop rows moving while you read.
+                    let label = match waiting {
+                        Some((n, _)) => format!("    Holding \u{00B7} {} new", n),
+                        None => "    Hold".to_string(),
+                    };
+                    let held = waiting.is_some();
+                    let hr = theme::button(ui, if held { theme::Btn::On } else { theme::Btn::Secondary }, &label, true, true);
+                    let bar_col = if held || hr.hovered() { theme::COLOR_GOLD_BRIGHT } else { theme::COLOR_TEXT };
+                    paint_hold_glyph(ui.painter(), egui::pos2(hr.rect.left() + 12.0, hr.rect.center().y), bar_col);
+                    if hr.on_hover_text(if held { "Show live rows again" } else { "Stop rows moving while you read. Nothing is missed: new and closed connections wait above the table." })
+                        .clicked()
+                    {
+                        self.monitor_hold = if held { None } else { Some(self.records.clone()) };
+                    }
+                    // Group by program, by the other end's owner, or not at all.
+                    let cur = match self.table.group_by { GroupBy::Program => 0, GroupBy::Remote => 1, GroupBy::None => 2 };
+                    if let Some(i) = theme::segmented(ui, "mon_group", cur, &["Program", "Remote", "None"]) {
+                        self.table.group_by = [GroupBy::Program, GroupBy::Remote, GroupBy::None][i];
+                    }
+                    ui.label(theme::lbl("group"));
+                });
+            });
+        });
+        let r = ui.min_rect();
+        ui.painter().hline(r.x_range(), ui.cursor().top() - 0.5, egui::Stroke::new(1.0_f32, theme::COLOR_HAIR));
+
+        // While held: what is waiting, one click away.
+        if let Some((new_n, gone_n)) = waiting {
+            let mut release = false;
+            let fr = egui::Frame::none().fill(egui::Color32::from_rgb(33, 27, 8)).inner_margin(egui::Margin::symmetric(14.0, 6.0)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let (g, _) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
+                    paint_hold_glyph(ui.painter(), egui::pos2(g.left(), g.center().y), theme::COLOR_GOLD_BRIGHT);
+                    ui.add_space(-6.0);
+                    ui.label(egui::RichText::new("Holding still so rows don't move while you read.")
+                        .font(theme::mono(theme::FS_SM)).color(theme::COLOR_GOLD_BRIGHT));
+                    let plural = |n: usize, one: &str, many: &str| if n == 1 { one.to_string() } else { many.to_string() };
+                    let waiting = match (new_n, gone_n) {
+                        (0, 0) => "Nothing has changed yet.".to_string(),
+                        (n, 0) => format!("{} new {} {} waiting.", n, plural(n, "connection", "connections"), plural(n, "is", "are")),
+                        (0, g) => format!("{} closed {} {} waiting.", g, plural(g, "connection", "connections"), plural(g, "is", "are")),
+                        (n, g) => format!("{} new {} and {} closed are waiting.", n, plural(n, "connection", "connections"), g),
+                    };
+                    ui.label(egui::RichText::new(waiting).font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_2));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::button(ui, theme::Btn::Secondary, "Show them", true, true).clicked() { release = true; }
+                    });
+                });
+            });
+            let br = fr.response.rect;
+            ui.painter().hline(br.x_range(), br.bottom() - 0.5, egui::Stroke::new(1.0_f32, theme::P_PHOSPHOR.gamma_multiply(0.3)));
+            if release { self.monitor_hold = None; }
+        }
+        self.show_replay_strip(ui);
+    }
+
+    /// The log's generation: changes when an entry is added or evicted.
+    fn log_gen(&self) -> u64 {
+        let e = self.conn_log.entries();
+        e.back().map_or(0, |x| x.entry_id) ^ ((e.len() as u64) << 40)
+    }
+
+    /// G7: MONITOR's rows at the replayed moment, rebuilt from the connection
+    /// log — once per moment (and per log change), never per frame.
+    fn replay_rows_for(&mut self, t: f64) {
+        let gen = self.log_gen();
+        if matches!(&self.replay_rows, Some((at, g, _)) if *at == t && *g == gen) { return; }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+        let picked: Vec<crate::core::connection_log::LogEntry> =
+            crate::core::replay::open_at(self.conn_log.entries().iter(), t, self.session_start, now).into_iter().cloned().collect();
+        // The file is the one the entry recorded (older entries recorded
+        // none, and show none: today's program of the same name may be
+        // another file), its signer the one verified for that same path.
+        let mut geos: HashMap<String, crate::core::models::GeoInfo> = HashMap::new();
+        let mut rows = Vec::with_capacity(picked.len());
+        for e in picked {
+            let geo = match &e.geo {
+                Some(g) => g.clone(),
+                None if e.remote_addr.is_empty() => Default::default(),
+                None => geos.entry(e.remote_addr.clone()).or_insert_with(|| self.geo.lookup(&e.remote_addr)).clone(),
+            };
+            let (path, signed, signer, sig_pending) = crate::core::replay::identity_then(&e, |p| self.signing_or_queue(p));
+            let (classification, said) = crate::core::replay::verdict_then(&e);
+            let end = if e.still_active { now } else { e.timestamp + e.duration };
+            rows.push(ConnectionRecord {
+                key: ConnectionKey { protocol: e.protocol.clone(), local_addr: e.local_addr.clone(), local_port: e.local_port,
+                                     remote_addr: e.remote_addr.clone(), remote_port: e.remote_port,
+                                     owner: ConnectionKey::owner_for(&e.protocol, e.pid) },
+                pid: e.pid, state: e.state.clone(), classification,
+                process_name: e.process_name.clone(), process_path: path, parent_process_name: String::new(),
+                geo, first_seen: e.timestamp, last_seen: end.min(t).max(e.timestamp),
+                blocked: false, honeypot_suspect: false, intel_hit: false, policy_violation: false,
+                signed, sig_pending, signer, spawn_chain: Vec::new(), tx_bytes: 0, rx_bytes: 0, inbound: false,
+                verdict_reason: said.into(),
+                habit: Default::default(), evidence: Default::default(), intent: Default::default(),
+            });
+        }
+        self.replay_rows = Some((t, gen, rows));
+    }
+
+    /// G7: the time scrubber under MONITOR's bar — when connections opened
+    /// over the last 24 hours (FOE ticks in red), as far back as the log
+    /// reaches. Click or drag to see a past moment; the right edge is now.
+    fn show_replay_strip(&mut self, ui: &mut egui::Ui) {
+        use crate::core::replay::{self, WINDOW_SECS};
+        use chrono::TimeZone;
+        const BUCKETS: usize = 144; // 10 minutes each
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+        let t0 = now - WINDOW_SECS;
+        // Rebuilt when the log changes or a minute passes (idle: one comparison).
+        let (gen, minute) = (self.log_gen(), (now / 60.0) as i64);
+        if !matches!(&self.replay_hist, Some((g, m, _)) if *g == gen && *m == minute) {
+            let h = replay::histogram(self.conn_log.entries().iter(), t0, now, BUCKETS);
+            self.replay_hist = Some((gen, minute, h));
+        }
+        let reach = replay::reach(self.conn_log.entries().iter()).unwrap_or(now);
+        let clock = |t: f64| chrono::Local.timestamp_opt(t as i64, 0).single().map(|d| d.format("%H:%M").to_string()).unwrap_or_default();
+
+        let h = 24.0;
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::click_and_drag());
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, 0.0, theme::COLOR_BG);
+        let label_w = 96.0;
+        let live_w = 54.0;
+        let area = egui::Rect::from_min_max(egui::pos2(rect.left() + label_w, rect.top() + 3.0), egui::pos2(rect.right() - live_w, rect.bottom() - 8.0));
+        let x_of = |t: f64| area.left() + ((t - t0) / WINDOW_SECS) as f32 * area.width();
+        let t_of = |x: f32| t0 + (((x - area.left()) / area.width()).clamp(0.0, 1.0) as f64) * WINDOW_SECS;
+        // Label: what the strip is, or the moment shown.
+        let (word, col) = match self.replay_at {
+            Some(t) => (format!("REPLAY {}", clock(t)), theme::SEV_MEDIUM),
+            None => ("24 H".to_string(), theme::COLOR_TEXT_2),
+        };
+        p.text(egui::pos2(rect.left() + 14.0, rect.center().y - 2.0), egui::Align2::LEFT_CENTER, word, theme::strong(theme::FS_XS), col);
+        // Before the log's reach: nothing is known (not "nothing happened").
+        if reach > t0 {
+            let xr = x_of(reach).min(area.right());
+            let gap = egui::Rect::from_min_max(area.min, egui::pos2(xr, area.max.y));
+            let mut x = gap.left();
+            while x < gap.right() {
+                p.line_segment([egui::pos2(x, gap.bottom()), egui::pos2((x + 6.0).min(gap.right()), gap.top())], egui::Stroke::new(1.0_f32, theme::COLOR_HAIR));
+                x += 6.0;
+            }
+            if gap.width() > 120.0 {
+                p.text(egui::pos2(gap.right() - 6.0, gap.center().y), egui::Align2::RIGHT_CENTER,
+                    format!("log begins {}", clock(reach)), theme::mono(theme::FS_XS - 1.0), theme::COLOR_TEXT_2.gamma_multiply(0.8));
+            }
+        }
+        // The buckets.
+        if let Some((_, _, buckets)) = &self.replay_hist {
+            let max = buckets.iter().map(|b| b.opened).max().unwrap_or(0).max(1) as f32;
+            let bw = area.width() / buckets.len() as f32;
+            for (i, b) in buckets.iter().enumerate() {
+                if b.opened == 0 { continue; }
+                let hgt = (b.opened as f32 / max).sqrt() * area.height();
+                let x = area.left() + i as f32 * bw;
+                let r = egui::Rect::from_min_max(egui::pos2(x + 0.5, area.bottom() - hgt.max(1.5)), egui::pos2(x + bw - 0.5, area.bottom()));
+                p.rect_filled(r, 0.0, theme::P_PHOSPHOR.gamma_multiply(0.55));
+                if b.foes > 0 {
+                    p.rect_filled(egui::Rect::from_min_max(egui::pos2(x + 0.5, area.top()), egui::pos2(x + bw - 0.5, area.top() + 3.0)), 0.0, theme::COLOR_FOE);
+                }
+            }
+        }
+        // Hour marks: -24h … now.
+        for (k, txt) in [(0.0, "24 h ago"), (0.25, "18 h"), (0.5, "12 h"), (0.75, "6 h")] {
+            let x = area.left() + k * area.width();
+            p.text(egui::pos2(x, rect.bottom() - 1.0), egui::Align2::LEFT_BOTTOM, txt, theme::mono(theme::FS_XS - 1.5), theme::COLOR_TEXT_2.gamma_multiply(0.7));
+        }
+        p.hline(area.x_range(), area.bottom() + 0.5, egui::Stroke::new(1.0_f32, theme::COLOR_HAIR));
+        // LIVE at the right edge.
+        let live = egui::Rect::from_min_max(egui::pos2(rect.right() - live_w, rect.top()), rect.max);
+        let live_on = self.replay_at.is_none();
+        p.circle_filled(egui::pos2(live.left() + 12.0, live.center().y - 2.0), 3.5, if live_on { theme::COLOR_FRIEND } else { theme::COLOR_TEXT_2 });
+        p.text(egui::pos2(live.left() + 20.0, live.center().y - 2.0), egui::Align2::LEFT_CENTER, "LIVE", theme::strong(theme::FS_XS),
+            if live_on { theme::COLOR_FRIEND } else { theme::COLOR_TEXT_2 });
+        // The replayed moment.
+        if let Some(t) = self.replay_at {
+            let x = x_of(t);
+            p.vline(x, area.top() - 3.0..=area.bottom() + 2.0, egui::Stroke::new(2.0_f32, theme::SEV_MEDIUM));
+        }
+        // Hover: when, and how many opened then.
+        if let Some(pos) = resp.hover_pos() {
+            if area.x_range().contains(pos.x) {
+                let t = t_of(pos.x);
+                p.vline(pos.x, area.y_range(), egui::Stroke::new(1.0_f32, theme::COLOR_TEXT.gamma_multiply(0.5)));
+                let i = (((t - t0) / WINDOW_SECS) * BUCKETS as f64) as usize;
+                let b = self.replay_hist.as_ref().and_then(|(_, _, h)| h.get(i.min(BUCKETS - 1)).copied()).unwrap_or_default();
+                let tip = if t < reach { format!("{} \u{2014} before the log begins ({} kept, oldest drops first)", clock(t), crate::core::connection_log::MAX_ENTRIES) }
+                          else { format!("{} \u{00B7} {} opened in these 10 min{}. Click to see what was connected then.", clock(t), b.opened,
+                                    if b.foes > 0 { format!(", {} FOE", b.foes) } else { String::new() }) };
+                resp.clone().on_hover_text(tip);
+            } else if live.contains(pos) {
+                resp.clone().on_hover_text("Back to live");
+            }
+        }
+        // Click / drag: pick a moment; the LIVE end goes back to now.
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if resp.clicked() || resp.dragged() {
+                if live.contains(pos) || pos.x >= area.right() { self.replay_at = None; }
+                else if area.x_range().contains(pos.x) || resp.dragged() {
+                    let t = t_of(pos.x).max(reach).min(now - 1.0);
+                    self.replay_at = Some(t);
+                }
+            }
+        }
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+        // While replaying: what is shown, one click back.
+        if let Some(t) = self.replay_at {
+            let n = self.replay_rows.as_ref().map_or(0, |(_, _, r)| r.len());
+            let mut go: Option<Option<f64>> = None;
+            let fr = egui::Frame::none().fill(egui::Color32::from_rgb(33, 27, 8)).inner_margin(egui::Margin::symmetric(14.0, 6.0)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let when = chrono::Local.timestamp_opt(t as i64, 0).single().map(|d| d.format("%a %H:%M:%S").to_string()).unwrap_or_default();
+                    ui.label(egui::RichText::new(format!("REPLAY \u{00B7} {}", when)).font(theme::strong(theme::FS_SM)).color(theme::SEV_MEDIUM));
+                    ui.label(egui::RichText::new(format!("{} connection{} open then \u{00B7} from the connection log \u{00B7} read-only",
+                        n, if n == 1 { " was" } else { "s were" })).font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_2));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::button(ui, theme::Btn::Secondary, "Back to live  Esc", true, true).clicked() { go = Some(None); }
+                        if theme::button(ui, theme::Btn::Secondary, "+10 min", true, t + 600.0 < now).clicked() { go = Some(Some(t + 600.0)); }
+                        if theme::button(ui, theme::Btn::Secondary, "\u{2212}10 min", true, t - 600.0 >= reach).clicked() { go = Some(Some(t - 600.0)); }
+                    });
+                });
+            });
+            let br = fr.response.rect;
+            ui.painter().hline(br.x_range(), br.bottom() - 0.5, egui::Stroke::new(1.0_f32, theme::SEV_MEDIUM.gamma_multiply(0.35)));
+            if let Some(g) = go { self.replay_at = g; }
+        }
+        if let Some(t) = self.replay_at { self.replay_rows_for(t); } else { self.replay_rows = None; }
+    }
+
     fn show_dashboard_tab(&mut self, ui: &mut egui::Ui) {
         let _span = crate::utils::perf::span("show_dashboard_tab"); // TS_PERF=1 only
         use std::cell::Cell;
+        use crate::ui::connection_table::attention_rank;
 
         // ── Snapshot ───────────────────────────────────────────────
         let active = self.records.iter()
@@ -3217,106 +5164,65 @@ impl ThoughtSlayerApp {
             .count();
         let udp = self.records.iter()
             .filter(|r| r.key.protocol == "UDP" && r.state != "CLOSED").count();
-        let foe = self.records.iter().filter(|r| r.classification == Classification::Foe).count();
-        let total = self.total_seen;
         let records_n = self.records.len();
-
-        let inc_n = self.correlation.len();
-        let inc_ms = self.correlation.multistage_count();
-        let top = self.correlation.ranked().first().map(|i| (
-            i.severity_label(), i.process.clone(), i.score(),
-            i.distinct_techniques().join(" \u{2192} ")));
         // Only alerts raised by detections count toward risk (see threat_count).
         let alerts_n = self.alerts.threat_count();
-        let signals_n = self.signals.total();
 
-        let decoy_on = self.deception.is_enabled();
-        let decoy_ports = self.deception.bound_ports().len();
         let soar_on = self.playbook.is_armed();
         let soar_en = self.playbook.enabled_count();
         let soar_total = self.playbook.playbook_count();
-        let zt_enforce = self.tracker.process_policy.as_ref()
-            .map(|p| p.enforce_count()).unwrap_or(0);
-        // Canary names (watched whenever they exist) + opt-in decoy files.
-        let canary_n = self.deception.canary_names().len();
-        let canary_files = self.deception.canary_files_on();
-        // Lookups are only visible through DNS-Client ETW — no green light without it.
-        let canary_watched = self.etw.is_available();
-        let canary_tip = if canary_n == 0 {
-            "No canary names yet \u{2014} arm DECEPTION to create them.".to_string()
-        } else {
-            let mut t = String::new();
-            if !canary_watched {
-                t.push_str("NOT WATCHED: DNS telemetry (ETW) is unavailable \u{2014} run as Administrator \
-                            so canary lookups can be seen.\n\n");
-            }
-            t.push_str("Canary hostnames \u{2014} any lookup of one is a tripwire:\n");
-            for n in self.deception.canary_names() { t.push_str(&format!("  {}\n", n)); }
-            let planted = self.deception.canary_planted();
-            if canary_files && !planted.is_empty() {
-                t.push_str("Decoy files naming them:\n");
-                for f in planted { t.push_str(&format!("  {}\n", f.path)); }
-            } else if canary_files {
-                t.push_str("Decoy files: on, none planted yet (arm DECEPTION)");
-            } else {
-                t.push_str("Decoy files: off \u{2014} set \"canary_files\": true in data/deception_config.json \
-                            and re-arm to plant them in Documents\\IT, or copy a name into your own decoys.");
-            }
-            t
-        };
-
-        let (ioc_h, ioc_d, ioc_a, _ioc_j) = self.ioc.counts();
-        let friends = self.tracker.friend_count();
-        let foes_db = self.tracker.foe_count();
         let blocklist = self.tracker.blocklist_entries();
-        let updating = self.blocklist_rx.is_some();
 
         let elevated = self.is_elevated;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
-        let uptime = (now - self.session_start).max(0.0);
 
         // Coverage (G2): what ThoughtSlayer can actually see right now. A green
         // light is only as good as its sensors — Truth before Calm.
         // (name, state 0 off / 1 partial / 2 on, value, hover)
         let intel_age = self.tracker.threat_intel.as_deref().and_then(|t| t.oldest_file_age_days());
-        let etw_on = self.etw.is_available();
+        let etw_on = self.etw.dns_on();
+        let etw_bytes_on = self.etw.bytes_on();
         let dns_on = self.dns_prov.is_active(now);
-        let np_mode = self.netpath_watch.mode();
+        let rate = self.conn_rate_window.len() as f32 / 10.0;
+
+        let dns_left = self.dns_prov.warming_left(now);
         let sensors: Vec<(&'static str, u8, String, String)> = vec![
             ("ADMIN", if elevated { 2 } else { 0 },
              if elevated { "on".into() } else { "off".into() },
              if elevated { "Running as Administrator: blocking, cutting connections, network jails and every program's name all work.".into() }
-             else { "Not Administrator: blocking, cutting connections and network jails are off, and some programs can't be named. Use RESTART AS ADMINISTRATOR in the banner.".into() }),
-            ("ETW", if etw_on { 2 } else { 0 },
-             if etw_on { "on".into() } else { "off".into() },
-             if etw_on { "Windows event tracing: bytes per connection and every name lookup, per program.".into() }
+             else { "Not Administrator: blocking, cutting connections and network jails are off, and some programs can't be named. Use Restart as admin in the banner.".into() }),
+            ("ETW", if etw_on && etw_bytes_on { 2 } else if etw_on || etw_bytes_on { 1 } else { 0 },
+             if etw_on && etw_bytes_on { "live".into() } else if etw_on { "lookups only".into() } else if etw_bytes_on { "bytes only".into() } else { "off".into() },
+             if etw_on && etw_bytes_on { "Windows event tracing: bytes per connection and every name lookup, per program.".into() }
+             else if etw_on { "Name lookups are watched, but Windows refused bytes per connection (it needs Administrator): EXFIL, upload sizes, heartbeats and who-spoke-first can't be seen.".into() }
+             else if etw_bytes_on { "Bytes per connection are watched, but Windows refused the name-lookup feed: DIRECT-IP, DGA, CANARY, DNS-EXFIL and WEB-SERVICE can't run.".into() }
              else { "Windows event tracing is unavailable: DIRECT-IP, DGA, CANARY, EXFIL and DNS-EXFIL are off (needs Administrator or the Performance Log Users group).".into() }),
             ("DNS WATCH", if dns_on { 2 } else if etw_on { 1 } else { 0 },
-             if dns_on { "on".into() } else if etw_on { "warming".into() } else { "off".into() },
+             if dns_on { "on".into() } else if let Some(l) = dns_left { format!("warming \u{00B7} {} min", (l / 60.0).ceil().max(1.0) as u64) } else if etw_on { "warming".into() } else { "off".into() },
              if dns_on { "Which program looked up which name is known \u{2014} connections by raw address stand out.".into() }
              else if etw_on { "Watching name lookups; judging starts after ~5 minutes of telemetry (lookups from before can't be known).".into() }
-             else { "Needs ETW.".into() }),
+             else { "Needs Windows event tracing.".into() }),
             ("INTEL", if blocklist == 0 { 0 } else if intel_age.map_or(false, |d| d > 30.0) { 1 } else { 2 },
-             if blocklist == 0 { "0 lists".into() } else { format!("{}", blocklist) },
-             if blocklist == 0 { "No threat lists are loaded, so known-bad addresses can't be recognised. UPDATE LISTS downloads them (a plain download; nothing about you is sent).".into() }
-             else { format!("{} known-bad addresses loaded{}.", blocklist, intel_age.map(|d| format!("; oldest list {:.0} days old", d)).unwrap_or_default()) }),
-            ("ROADS-OUT", match np_mode { crate::core::netpath::WatchMode::Events => 2, crate::core::netpath::WatchMode::Polling => 1, _ => 0 },
-             match np_mode { crate::core::netpath::WatchMode::Events => "live".into(), crate::core::netpath::WatchMode::Polling => "30 s".into(), _ => "off".into() },
-             "Hosts file, proxy, DNS servers and the router's hardware address \u{2014} the settings that decide where all traffic goes.".into()),
+             if blocklist == 0 { "none".into() } else { format!("{}{}", group_digits(blocklist as u64), intel_age.map(|d| format!(" \u{00B7} {:.0} d old", d)).unwrap_or_default()) },
+             if blocklist == 0 { "No threat lists are loaded, so known-bad addresses can't be recognised. Update the threat lists (Ctrl K) downloads them \u{2014} a plain download; nothing about you is sent.".into() }
+             else { format!("{} known-bad addresses loaded{}.", group_digits(blocklist as u64), intel_age.map(|d| format!("; oldest list {:.0} days old", d)).unwrap_or_default()) }),
             ("FILE WATCH", if self.file_mon.is_available() { 2 } else { 0 },
              if self.file_mon.is_available() { "on".into() } else { "off".into() },
              if self.file_mon.is_available() { "Watching which programs open your browsers' saved passwords, cookies and keys.".into() }
              else { format!("Browser-password theft can't be seen: {}.", self.file_mon.error().unwrap_or("the file sensor isn't running")) }),
-            ("IDENTITY", if self.identity.len() > 0 { 2 } else { 1 },
-             format!("{}", self.identity.len()),
-             format!("{} programs known by publisher and folder \u{2014} a copied name can't borrow their trust.", self.identity.len())),
+            ("RESPONSES", if soar_on { 2 } else { 0 },
+             if soar_on { format!("{} of {} \u{00B7} dry-run", soar_en, soar_total) } else { "off".into() },
+             guide_tip("soar").to_string()),
         ];
-        let partial_view = !elevated || !etw_on || blocklist == 0;
-        let uptime_str = format!("{:02}:{:02}:{:02}",
-            (uptime / 3600.0) as u32, ((uptime % 3600.0) / 60.0) as u32, (uptime % 60.0) as u32);
-        let rate = self.conn_rate_window.len() as f32 / 10.0;
 
-        // Top talkers — live processes ranked by active-connection count.
+        // The verdict mix, counted the way the MONITOR's chips count it.
+        let mut mix = (0usize, 0usize, 0usize, 0usize, 0usize);
+        for r in &self.records {
+            match attention_rank(r) { 0 => mix.0 += 1, 1 | 2 => mix.1 += 1, 3 => mix.2 += 1, 4 => mix.3 += 1, _ => mix.4 += 1 }
+        }
+
+        // Top talkers — live processes ranked by active-connection count, with
+        // their worst verdict and how many Windows services they host.
         let mut talk: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for r in &self.records {
             if r.state != "CLOSED" && r.state != "TIME_WAIT" && !r.process_name.is_empty() {
@@ -3328,485 +5234,540 @@ impl ThoughtSlayerApp {
         top_talkers.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         top_talkers.truncate(5);
         let max_talk = top_talkers.first().map(|t| t.1).unwrap_or(1).max(1);
-
-        // Recent security signals (newest first).
-        let recent: Vec<(&'static str, String)> = self.signals.recent(7).iter()
-            .map(|s| (s.kind.tag(), s.detail.clone())).collect();
+        let talker_marks: Vec<(String, usize, theme::Mark, usize)> = top_talkers.iter().map(|(name, n)| {
+            let mut worst = u8::MAX;
+            let mut m = theme::Mark::Routine;
+            let mut pids: std::collections::HashSet<u32> = Default::default();
+            for r in self.records.iter().filter(|r| &r.process_name == name) {
+                pids.insert(r.pid);
+                let rank = attention_rank(r);
+                if rank < worst {
+                    worst = rank;
+                    m = if rank == 5 { theme::Mark::Listening } else { theme::classification_mark(r.classification, r.evidence.routine) };
+                }
+            }
+            let svcs: usize = pids.iter().filter_map(|p| self.table.services.get(p)).map(|s| s.count).sum();
+            (name.clone(), *n, m, svcs)
+        }).collect();
 
         // NEW TODAY (G3), newest first.
         let new_today: Vec<(f64, FirstKind, String)> = self.firsts.today(now).into_iter()
             .map(|f| (f.ts, f.kind, f.text.clone())).collect();
 
-        // Live connection-rate trend (per-second samples) for the hero sparkline.
-        let rate_hist: Vec<f32> = self.rate_history.iter().copied().collect();
-        let rate_peak = rate_hist.iter().copied().fold(0.0_f32, f32::max);
+        // The 30-minute trend and the detection that marks it.
+        let trend = self.rate_trend.series();
+        let trend_peak = self.rate_trend.peak().max(rate);
+        let etw_bytes = self.etw.bytes_on();
+        let out_h = if etw_bytes { self.rate_trend.out_per_hour(now, self.bytes_out_total) } else { None };
+        let trend_mark: Option<(f32, String)> = self.signals.recent(64).into_iter()
+            .filter(|s| now - s.ts <= 1800.0 && s.severity >= 50)
+            .max_by(|a, b| a.severity.cmp(&b.severity).then(a.ts.partial_cmp(&b.ts).unwrap_or(std::cmp::Ordering::Equal)))
+            .map(|s| {
+                let who = s.process.trim_end_matches(".exe").trim_end_matches(".EXE").to_string();
+                let what = match s.kind { SignalKind::BinarySwap => "swapped".to_string(), k => k.tag().to_lowercase() };
+                (((now - s.ts) / 1800.0) as f32, format!("\u{25B2} {} {} \u{00B7} {}", who, what, fmt_hms(s.ts).chars().take(5).collect::<String>()))
+            });
+        let checked = self.sniffer.last_poll().map(|t| (now - t).max(0.0));
 
-        // Classification mix across live records (for the composition bar).
-        let cls_friend  = self.records.iter().filter(|r| r.classification == Classification::Friend).count();
-        let cls_unknown = self.records.iter().filter(|r| r.classification == Classification::Unknown).count();
-        let cls_foe     = foe; // already computed above
-        // UNKNOWN split by the evidence ledger (C2): explained (ROUTINE),
-        // not explained (worth a glance), and endpoints with no remote peer.
-        let cls_routine = self.records.iter()
-            .filter(|r| r.classification == Classification::Unknown && r.evidence.routine).count();
-        let cls_unexpl  = self.records.iter()
-            .filter(|r| crate::ui::connection_table::attention_rank(r) == 1).count();
-        let cls_unident = self.records.iter()
-            .filter(|r| r.classification == Classification::Unknown
-                && crate::ui::connection_table::attention_rank(r) == 2).count();
-        let cls_endpts  = cls_unknown.saturating_sub(cls_routine + cls_unexpl + cls_unident);
-
-        // Top origin countries by connection count.
+        // Where they go: places in the world (not loopback), then your network.
         let mut ccount: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut lan_n = 0usize;
         for r in &self.records {
-            let name = if !r.geo.country_name.trim().is_empty() { r.geo.country_name.as_str() }
-                       else { r.geo.country_code.as_str() };
+            if r.key.remote_addr.is_empty() || r.key.protocol == "UDP" { continue; }
+            if crate::utils::net::is_local_ip(&r.key.remote_addr) {
+                let lo = crate::utils::net::normalize_ip(&r.key.remote_addr).parse::<std::net::IpAddr>().map_or(false, |a| a.is_loopback());
+                if !lo { lan_n += 1; }
+                continue;
+            }
+            let name = if !r.geo.country_name.trim().is_empty() { r.geo.country_name.as_str() } else { r.geo.country_code.as_str() };
             if name.trim().is_empty() { continue; }
             *ccount.entry(name).or_insert(0) += 1;
         }
-        let mut countries: Vec<(String, usize)> =
-            ccount.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        let mut countries: Vec<(String, usize)> = ccount.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         countries.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        countries.truncate(6);
-        let max_cc = countries.first().map(|c| c.1).unwrap_or(1).max(1);
+        countries.truncate(if lan_n > 0 { 3 } else { 4 });
+        let mut origins: Vec<(String, String, usize)> = countries.iter().map(|(name, n)| {
+            let mut orgs: std::collections::HashMap<&str, usize> = Default::default();
+            let mut cc = String::new();
+            for r in self.records.iter().filter(|r| &r.geo.country_name == name || &r.geo.country_code == name) {
+                if cc.is_empty() { cc = r.geo.country_code.clone(); }
+                let org = r.geo.asn.split_once(' ').map(|(_, o)| o.trim()).unwrap_or("");
+                if !org.is_empty() { *orgs.entry(org).or_insert(0) += 1; }
+            }
+            let mut ranked: Vec<(&str, usize)> = orgs.into_iter().collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+            let top: Vec<&str> = ranked.iter().take(2).map(|(o, _)| *o).collect();
+            let label = if top.is_empty() { name.clone() } else { format!("{} \u{00B7} mostly {}", name, top.join(", ")) };
+            (if cc.is_empty() { "\u{2014}".into() } else { cc }, label, *n)
+        }).collect();
+        if lan_n > 0 {
+            let devs = self.lan.len();
+            origins.push(("LAN".into(), format!("Your network \u{00B7} {} device{}", devs, if devs == 1 { "" } else { "s" }), lan_n));
+        }
+        let max_cc = origins.iter().map(|o| o.2).max().unwrap_or(1).max(1);
 
         // ── Deferred actions ───────────────────────────────────────
-        let act_decoy = Cell::new(false);
-        let act_soar = Cell::new(false);
-        let act_reload = Cell::new(false);
-        let act_update = Cell::new(false);
-        let go_incidents = Cell::new(false);
-        let act_check = Cell::new(false);
+        let go_view: Cell<Option<MainView>> = Cell::new(None);
+        let go_tab: Cell<Option<BottomTab>> = Cell::new(None);
+        let go_case: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+        let go_act: std::cell::RefCell<Option<(Action, String)>> = std::cell::RefCell::new(None);
+        let go_guide: Cell<Option<&'static str>> = Cell::new(None);
+        let go_search: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+        let hero_at: Cell<Option<egui::Pos2>> = Cell::new(None);
+        let go_degraded = Cell::new(false);
+        // WAKING UP shows on the first run for ten minutes (or until a preview asks).
+        let waking = self.first_run && (now - self.session_start) < 600.0;
+
+        // ── More snapshot: the answer in words ─────────────────────
+        let posture = self.posture();
+        let programs_n = {
+            let mut s: std::collections::HashSet<&str> = Default::default();
+            for r in &self.records { if !r.process_name.is_empty() { s.insert(r.process_name.as_str()); } }
+            s.len()
+        };
+        let listening_n = self.records.iter().filter(|r| r.state == "LISTEN").count();
+        let cases = self.action_cases();
+        let open_cases: Vec<Case> = cases.iter().filter(|c| !self.dismissals.hides(c)).cloned().collect();
+        let incidents_n = open_cases.iter().filter(|c| c.source != ac::CaseSource::System).count();
+        let top_case = open_cases.first().cloned();
+        // Partly on counts as working (DNS WATCH warming up), except kernel
+        // events with lookups only: bytes per connection are really missing.
+        let half_etw = |s: &(&str, u8, String, String)| s.0 == "ETW" && s.1 == 1;
+        let sensors_on = sensors.iter().filter(|s| s.1 >= 1 && !half_etw(s)).count();
+        let sensors_off: Vec<&str> = sensors.iter().filter(|s| s.1 == 0 || half_etw(s)).map(|s| s.0).collect();
+        let etw_half = sensors.iter().any(|s| half_etw(s));
+        let off_words: Vec<String> = sensors_off.iter().enumerate()
+            .map(|(i, n)| {
+                let w = match *n { "ADMIN" => "Firewall", "ETW" if etw_half => "Bytes per connection", n => sensor_plain(n) };
+                if i == 0 { w.to_string() } else { w.to_lowercase() }
+            }).collect();
+        let hero_title = match posture {
+            Posture::Look => match open_cases.len() {
+                0 => "SOMETHING NEEDS A LOOK".to_string(),
+                1 => "ONE THING NEEDS A LOOK".to_string(),
+                n => format!("{} THINGS NEED A LOOK", number_word(n)),
+            },
+            p => p.title().to_string(),
+        };
+        let posture_line = match (&top_case, posture) {
+            (Some(c), Posture::ActNow | Posture::Look) => {
+                let more = open_cases.len().saturating_sub(1);
+                let t = c.title.trim_end_matches('.');
+                if more > 0 { format!("{}. {} more need{} a look in the Action Center.", t, more, if more == 1 { "s" } else { "" }) }
+                else { format!("{}.", t) }
+            }
+            (None, Posture::ActNow) => format!("{} connection{} to an address on your foe list or a threat list. Open the Monitor to see which program.",
+                mix.0, if mix.0 == 1 { " goes" } else { "s go" }),
+            (None, Posture::Look) => format!("{} alert{} from a detection {} still open. Read {} in the Monitor's Alerts tab.",
+                alerts_n, if alerts_n == 1 { "" } else { "s" }, if alerts_n == 1 { "is" } else { "are" }, if alerts_n == 1 { "it" } else { "them" }),
+            _ => if mix.1 == 0 {
+                format!("{} conversations from {} programs. Every one is explained by its evidence. Nothing needs you.", records_n, programs_n)
+            } else {
+                format!("{} conversations from {} programs. {} are explained by their evidence; {} aren't yet, and nothing points to a threat. Nothing needs you.",
+                    records_n, programs_n, mix.2 + mix.3, mix.1)
+            },
+        };
+        // The hero's one recommended action (the Action Center's own choice).
+        let hero_act: Option<(Action, String)> = top_case.as_ref().filter(|_| posture != Posture::AllClear).and_then(|c| {
+            let acts = ac::actions_for(c);
+            let (i, _) = ac::recommend(c, &acts)?;
+            let a = acts[i].clone();
+            let label = match &a { Action::Freeze { name, .. } => format!("Freeze {}", name), other => other.label() };
+            Some((a, label))
+        });
+
+        // Top incident as a short timeline: "ExampleApp.exe — program file
+        // replaced, then …", its first steps, and its case in the Action Center.
+        let top_inc = self.correlation.ranked().first().map(|i| {
+            let story = field_guide::describe_incident(i);
+            let names: Vec<String> = story.steps.iter().take(2).map(|(e, _)| e.name.to_lowercase()).collect();
+            let mut who = i.process_names().into_iter().filter(|n| !n.trim().is_empty()).collect::<Vec<_>>().join(" \u{21E2} ");
+            // No program (a listed address you marked FRIEND): named by its address.
+            if who.is_empty() { who = i.remotes.first().cloned().unwrap_or_default(); }
+            let title = if names.is_empty() { story.headline.clone() }
+                        else if who.is_empty() { names.join(", then ") }
+                        else { format!("{} \u{2014} {}", who, names.join(", then ")) };
+            let steps: Vec<(f64, String, String, u8)> = i.chain.iter().take(3).map(|s| {
+                let (_, rest) = event_head(&s.detail);
+                (s.ts, rest, s.technique.to_string(), s.severity)
+            }).collect();
+            (cap_first(&i.severity_label().to_lowercase()), i.score(), title, steps, format!("inc|{}", i.id))
+        });
+
+        // Doors by reach.
+        let (doors_all, doors_net, doors_inet, doors_local) = {
+            let (d, _) = self.exposure_doors();
+            use crate::core::exposure::Reach;
+            (d.len(),
+             d.iter().filter(|x| matches!(x.reach, Reach::Network | Reach::Link | Reach::Everywhere)).count(),
+             d.iter().filter(|x| x.reach == Reach::Internet).count(),
+             d.iter().filter(|x| x.reach == Reach::ThisComputer).count())
+        };
 
         let c_dim = theme::COLOR_TEXT_DIM;
+        let c_t2 = theme::COLOR_TEXT_2;
         let c_txt = theme::COLOR_TEXT;
-        let c_green = egui::Color32::from_rgb(120, 210, 140);
-        let c_foe = theme::COLOR_FOE;
-        let c_amber = egui::Color32::from_rgb(255, 200, 90);
+        let gold = theme::COLOR_GOLD_BRIGHT;
 
-        let c_udp  = egui::Color32::from_rgb(120, 170, 200);
-        let c_gold = theme::COLOR_GOLD_BRIGHT;
-        let c_teal = egui::Color32::from_rgb(90, 175, 200);
-
-        // Overall posture verdict, shared by the hero band and THREATS accent.
-        // ("ELEVATED RISK", not "ELEVATED": the SYSTEM card also shows process
-        // privilege as ELEVATED / NOT ELEVATED, and the two read as the same thing.)
-        let (verdict_txt, verdict_col) =
-            if cls_foe > 0 || inc_ms > 0 { ("\u{25C9} THREAT ACTIVE", c_foe) }
-            else if inc_n > 0 || alerts_n > 0 { ("\u{25B2} ELEVATED RISK", c_amber) }
-            else { ("\u{25CF} SECURE", c_green) };
-
-        // Row sizing from last frame's measurements (see `dash_card`): each row
-        // gets its tallest card's natural height, and any spare window height is
-        // split between the insight and composition rows so the hub fills the
-        // window instead of leaving a void (or clipping under the status bar).
-        let [nat_kpi, nat_ins, nat_cmp] = self.dash_row_nat;
-        let avail_h = ui.available_height();
-        let extra = if self.dash_nat_total > 0.0 { (avail_h - self.dash_nat_total - 4.0).max(0.0) } else { 0.0 };
-        let (kpi_min, ins_min, cmp_min) = (nat_kpi, nat_ins + extra * 0.55, nat_cmp + extra * 0.45);
+        let [nat_kpi, nat_ins, _] = self.dash_row_nat;
         let mut meas = [0.0_f32; 3];
-        let mut content_h = 0.0_f32;
+
+        // The plate: contours wrap every panel; red pressure round the answer
+        // when something needs a look. Only last frame's panels in this view.
+        {
+            let plate = ui.max_rect().expand2(egui::vec2(10.0, 6.0));
+            let panels: Vec<egui::Rect> = self.plate_rects.iter().copied().filter(|r| plate.intersects(*r)).collect();
+            let press = match posture {
+                Posture::AllClear => None,
+                Posture::Look => panels.first().map(|r| (r.left_center() + egui::vec2(r.width() * 0.25, 0.0), 0.55)),
+                Posture::ActNow => panels.first().map(|r| (r.left_center() + egui::vec2(r.width() * 0.25, 0.0), 1.0)),
+            };
+            let ptr = ui.input(|i| i.pointer.hover_pos());
+            crate::ui::crt::paint_plate(ui.painter(), plate, &panels, press, ptr);
+        }
 
         egui::ScrollArea::vertical()
             .id_source("dashboard_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let top_y = ui.cursor().top();
-                let gap = 12.0;
-                ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
-                ui.add_space(2.0);
+                let gap = 10.0;
+                let full_w = ui.available_width();
+                let max_w = 1560.0_f32.min(full_w);
+                let side = ((full_w - max_w) / 2.0).max(0.0);
+                ui.horizontal_top(|ui| {
+                ui.add_space(side);
+                ui.vertical(|ui| {
+                ui.set_width(max_w);
+                ui.spacing_mut().item_spacing = egui::vec2(gap, 10.0);
+                ui.add_space(6.0);
 
-                // ── Hero band: posture verdict + live traffic sparkline ──
-                let hero_w = (ui.available_width() - 24.0).max(120.0);
-                // U1: the same question, answered in full (ACTIONS → CHECK) —
-                // asked right beside the status it deepens.
-                let header = |ui: &mut egui::Ui| {
-                    ui.add_space(10.0);
-                    if ui.add(egui::Button::new(egui::RichText::new("IS MY COMPUTER OK?").monospace().strong()
-                            .size(theme::FS_XS).color(theme::HAZARD_DARK))
-                        .fill(theme::HAZARD_YELLOW).min_size(egui::vec2(0.0, 15.0)))
-                        .on_hover_text("One answer and five plain lines: threats, what ThoughtSlayer can see, what changed since your last check, open doors, and remote control.")
-                        .clicked()
-                    {
-                        act_check.set(true);
-                    }
-                };
-                let _ = dash_card_ext(ui, hero_w, 76.0, verdict_col, "SYSTEM STATUS", header, |ui| {
-                    let (rect, hero) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 70.0), egui::Sense::hover());
-                    // (Its posture tooltip is attached below, after the sensor
-                    // chips — and never over them, so a chip's own tooltip
-                    // isn't covered by this one.)
-                    // The verdict glides to its new colour when posture changes
-                    // (one-shot animation: repaints only while it moves).
-                    let vcol = {
-                        let t = ui.ctx().animate_value_with_time(egui::Id::new("posture_rgb_r"), verdict_col.r() as f32, 0.6);
-                        let g = ui.ctx().animate_value_with_time(egui::Id::new("posture_rgb_g"), verdict_col.g() as f32, 0.6);
-                        let b = ui.ctx().animate_value_with_time(egui::Id::new("posture_rgb_b"), verdict_col.b() as f32, 0.6);
-                        egui::Color32::from_rgb(t as u8, g as u8, b as u8)
-                    };
-                    let p = ui.painter();
-                    let vg = p.layout_no_wrap(verdict_txt.to_string(), egui::FontId::monospace(theme::FS_HERO), vcol);
-                    let vw = vg.size().x;
-                    p.galley(egui::pos2(rect.left(), rect.top() + 5.0), vg, vcol);
-                    // Truth: a green light only covers what the sensors can see.
-                    if partial_view && verdict_txt.contains("SECURE") {
-                        p.text(egui::pos2(rect.left() + vw + 10.0, rect.top() + 12.0), egui::Align2::LEFT_TOP,
-                            "\u{00B7} PARTIAL VIEW", egui::FontId::monospace(theme::FS_MD), c_amber);
-                    }
-                    p.text(egui::pos2(rect.left() + 1.0, rect.top() + 32.0), egui::Align2::LEFT_TOP,
-                        format!("{} active \u{2022} {} UDP \u{2022} {} foe \u{2022} {} incident(s) \u{2022} up {}",
-                            active, udp, cls_foe, inc_n, uptime_str),
-                        egui::FontId::monospace(9.5), c_dim);
-                    // Sensor chips (G2): what the verdict can stand on. Every
-                    // chip is always shown (Truth): when the row is short on
-                    // room it takes width from the sparkline, then drops the
-                    // values (they stay in each chip's hover text).
-                    let chips_end: f32;
-                    {
-                        let mut x = rect.left();
-                        let y = rect.top() + 50.0;
-                        let font = egui::FontId::monospace(theme::FS_XS);
-                        let room = (rect.right() - 180.0).max(rect.left() + 200.0);
-                        let width_of = |compact: bool| sensors.iter().map(|(n, _, v, _)| {
-                            let l = if compact { n.to_string() } else { format!("{} {}", n, v) };
-                            p.layout_no_wrap(l, font.clone(), theme::COLOR_TEXT).size().x + 21.0
-                        }).sum::<f32>();
-                        let compact = rect.left() + width_of(false) > room;
-                        for (name, state, value, tip) in &sensors {
-                            let label = if compact { name.to_string() } else { format!("{} {}", name, value) };
-                            let g = p.layout_no_wrap(label, font.clone(), theme::COLOR_TEXT);
-                            let w = g.size().x + 16.0;
-                            let chip = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, 15.0));
-                            // Each chip eases between off / partial / on when its sensor changes.
-                            let t = ui.ctx().animate_value_with_time(egui::Id::new(("sensor", *name)), *state as f32 / 2.0, 0.4);
-                            let lerp = |a: egui::Color32, b: egui::Color32, t: f32| egui::Color32::from_rgb(
-                                (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t) as u8,
-                                (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t) as u8,
-                                (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t) as u8);
-                            let dot = if t < 0.5 { lerp(c_foe, c_amber, t * 2.0) } else { lerp(c_amber, c_green, (t - 0.5) * 2.0) };
-                            p.rect_filled(chip, 3.0, egui::Color32::from_rgb(18, 17, 12));
-                            p.rect_stroke(chip, 3.0, egui::Stroke::new(1.0_f32,
-                                egui::Color32::from_rgba_unmultiplied(dot.r(), dot.g(), dot.b(), 90)));
-                            p.circle_filled(egui::pos2(chip.left() + 6.0, chip.center().y), 2.5, dot);
-                            let tc = if *state == 2 { theme::COLOR_TEXT } else { dot };
-                            p.galley(egui::pos2(chip.left() + 11.0, chip.center().y - g.size().y / 2.0), g, tc);
-                            ui.interact(chip, egui::Id::new(("sensor_tip", *name)), egui::Sense::hover())
-                                .on_hover_text(if compact { format!("{}: {}. {}", name, value, tip) } else { tip.clone() });
-                            x += w + 5.0;
-                        }
-                        chips_end = x;
-                        // The posture tooltip everywhere in the hero except the
-                        // chip row (gaps between chips included): one tooltip at
-                        // a time, and the chip's is the one you asked for.
-                        let chip_row = egui::Rect::from_min_max(egui::pos2(rect.left() - 2.0, y - 3.0),
-                            egui::pos2(chips_end + 2.0, y + 18.0));
-                        if !hero.hover_pos().map_or(false, |pt| chip_row.contains(pt)) {
-                            hero.on_hover_text(guide_tip("posture"));
-                        }
-                    }
-                    let p = ui.painter();
-                    // Right side: live connection-rate sparkline (after the chips).
-                    let sx0 = (rect.left() + rect.width() * 0.48).max(chips_end + 12.0).min(rect.right() - 160.0);
-                    p.text(egui::pos2(sx0, rect.top()), egui::Align2::LEFT_TOP,
-                        "LIVE CONNECTION RATE", egui::FontId::monospace(8.5), c_dim);
-                    p.text(egui::pos2(rect.right(), rect.top()), egui::Align2::RIGHT_TOP,
-                        format!("{:.1}/s \u{2022} peak {:.1}/s", rate, rate_peak),
-                        egui::FontId::monospace(8.5), theme::P_PHOSPHOR);
-                    let spark = egui::Rect::from_min_max(
-                        egui::pos2(sx0, rect.top() + 15.0), egui::pos2(rect.right(), rect.bottom()));
-                    if rate_hist.len() >= 2 {
-                        dash_sparkline(p, spark, &rate_hist, theme::P_PHOSPHOR,
-                            egui::Color32::from_rgba_unmultiplied(220, 190, 90, 38));
-                    } else {
-                        p.text(spark.center(), egui::Align2::CENTER_CENTER,
-                            "collecting telemetry\u{2026}", egui::FontId::monospace(9.0), c_dim);
-                    }
+                // ── First run: waking up (board G), for its first minutes ──
+                if waking { self.waking_up(ui, max_w); }
+
+                // ── Hero: the answer, what it stands on, and the trend ──
+                let pc = posture.color();
+                theme::panel_with(ui, theme::panel_frame().inner_margin(egui::Margin::symmetric(16.0, 12.0)), pc, |ui| {
+                    ui.set_width(max_w - 32.0 - 2.0);
+                    let wide = max_w > 1100.0;
+                    let left_w = if wide { (max_w - 32.0) * 0.6 } else { max_w - 32.0 };
+                    let layout = if wide { egui::Layout::left_to_right(egui::Align::Min) } else { egui::Layout::top_down(egui::Align::Min) };
+                    ui.with_layout(layout, |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(28.0, 8.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(left_w - 28.0);
+                            ui.spacing_mut().item_spacing.y = 7.0;
+                            let checked_txt = match checked { Some(s) if s < 2.0 => "checked just now".to_string(),
+                                                              Some(s) => format!("checked {:.0} s ago", s), None => "starting".to_string() };
+                            dash_head(ui, "// is my computer ok?", Some(&checked_txt));
+                            // The verdict, in the display face.
+                            let t = ui.input(|i| i.time);
+                            let breathe = if posture == Posture::ActNow { 0.35 + 0.65 * (0.5 + 0.5 * (t * std::f64::consts::PI).cos()) as f32 } else { 1.0 };
+                            let hr = ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                ui.label(egui::RichText::new(posture.glyph()).font(theme::display(theme::FS_DISPLAY_LG * 0.8)).color(pc.gamma_multiply(breathe)));
+                                let r = ui.add(egui::Label::new(egui::RichText::new(&hero_title).font(theme::display(theme::FS_DISPLAY_LG)).color(pc)).wrap());
+                                r.on_hover_text(guide_tip("posture"));
+                            }).response.rect;
+                            hero_at.set(Some(hr.min));
+                            let mut job = egui::text::LayoutJob::default();
+                            job.append(&posture_line, 0.0, egui::TextFormat { font_id: theme::mono(theme::FS_MD), color: c_txt,
+                                line_height: Some(19.0), ..Default::default() });
+                            job.wrap.max_width = (left_w - 28.0).min(760.0);
+                            ui.label(job);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                                if let (Some(c), Some((a, label))) = (&top_case, &hero_act) {
+                                    let kind = if posture == Posture::ActNow { theme::Btn::DangerPrimary } else { theme::Btn::Primary };
+                                    if theme::button(ui, kind, label, false, true).on_hover_text(a.detail()).clicked() {
+                                        *go_act.borrow_mut() = Some((a.clone(), c.id.clone()));
+                                    }
+                                    if theme::button(ui, theme::Btn::Secondary, "See the evidence", false, true)
+                                        .on_hover_text("Open this in the Action Center: the evidence, what each choice touches, and undo").clicked() {
+                                        *go_case.borrow_mut() = Some(c.id.clone());
+                                    }
+                                    if theme::button(ui, theme::Btn::Quiet, "Explain this", false, true).clicked() {
+                                        go_guide.set(Some(c.guide));
+                                    }
+                                    ui.label(egui::RichText::new(action_note(a)).font(theme::mono(11.5)).color(c_dim));
+                                }
+                            });
+                            // What the answer stands on (G2): the six sensors, always shown.
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(14.0, 2.0);
+                                for (name, state, value, tip) in &sensors {
+                                    let col = match state { 2 => theme::EVIDENCE_POS, 1 => theme::COLOR_UNKNOWN, _ => theme::SEV_MEDIUM };
+                                    inst_chip(ui, col, sensor_plain(name), value).on_hover_text(tip.as_str());
+                                }
+                            });
+                        });
+                        // The trend: new connections per second over 30 minutes.
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            let w = ui.available_width();
+                            ui.set_width(w);
+                            dash_head(ui, "new connections / second \u{00B7} 30 min", None);
+                            let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 72.0), egui::Sense::hover());
+                            dash_trend(ui.painter(), r, &trend, TREND_POINTS + 1, trend_mark.as_ref().map(|m| m.0), gold);
+                            if trend.is_empty() {
+                                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "collecting\u{2026}", theme::mono(theme::FS_SM), c_dim);
+                            }
+                            resp.on_hover_text(format!("New connections per second, one point every 30 s. Now {:.1}/s, peak {:.1}/s.", rate, trend_peak));
+                            // −30 min · the marked detection · now.
+                            let (ar, _) = ui.allocate_exact_size(egui::vec2(w, 16.0), egui::Sense::hover());
+                            {
+                                let p = ui.painter();
+                                let f = theme::mono(theme::FS_XS);
+                                p.text(ar.left_center(), egui::Align2::LEFT_CENTER, "\u{2212}30 min", f.clone(), c_dim);
+                                p.text(ar.right_center(), egui::Align2::RIGHT_CENTER, "now", f.clone(), c_dim);
+                                if let Some((_, label)) = &trend_mark {
+                                    p.text(ar.center(), egui::Align2::CENTER_CENTER, label, f, theme::SEV_HIGH);
+                                }
+                            }
+                            let (lr, _) = ui.allocate_exact_size(egui::vec2(w, 1.0), egui::Sense::hover());
+                            ui.painter().hline(lr.x_range(), lr.center().y, egui::Stroke::new(1.0_f32, theme::COLOR_HAIR));
+                            ui.columns(3, |c| {
+                                let out = match out_h { Some(b) => format!("{}/h", crate::utils::net::format_bytes(b)), None => "\u{2014}".to_string() };
+                                for (i, (k, v, col)) in [("now", format!("{:.1}/s", rate), gold),
+                                                         ("peak", format!("{:.1}/s", trend_peak), c_txt),
+                                                         ("data out", out, c_txt)].into_iter().enumerate() {
+                                    c[i].label(theme::lbl(k));
+                                    let r = c[i].label(egui::RichText::new(v).font(theme::display(22.0)).color(col));
+                                    if k == "data out" {
+                                        r.on_hover_text(if etw_bytes { "Bytes sent off this computer per hour, over the last 30 minutes (from Windows event tracing)." }
+                                                        else { "Needs Windows event tracing (ETW), which isn't available." });
+                                    }
+                                }
+                            });
+                        });
+                    });
                 });
-                ui.add_space(gap);
 
-                // ── KPI row: five stat cards ─────────────────────────────
-                let w5 = dash_col_w(ui, 5, gap);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    // CONNECTIONS
-                    meas[0] = meas[0].max(dash_card(ui, w5, kpi_min, theme::P_PHOSPHOR, "CONNECTIONS", |ui| {
-                        dash_hero(ui, &active.to_string(), "ACTIVE TCP", theme::P_PHOSPHOR);
-                        ui.add_space(3.0);
-                        dash_stat(ui, "UDP endpoints", &udp.to_string(), c_udp).on_hover_text(guide_tip("tcp-udp"));
-                        dash_stat(ui, "FOE", &foe.to_string(), if foe > 0 { c_foe } else { c_dim }).on_hover_text(guide_tip("foe"));
-                        dash_stat(ui, "TOTAL seen", &total.to_string(), c_txt);
-                    }));
-                    // THREATS
-                    meas[0] = meas[0].max(dash_card(ui, w5, kpi_min, verdict_col, "THREATS", |ui| {
-                        let inc_col = if inc_ms > 0 { c_foe } else if inc_n > 0 { c_amber } else { c_green };
-                        dash_hero(ui, &inc_n.to_string(), "INCIDENTS", inc_col);
-                        ui.add_space(3.0);
-                        dash_stat(ui, "Multi-stage", &inc_ms.to_string(), if inc_ms > 0 { c_foe } else { c_dim }).on_hover_text(guide_tip("multistage"));
-                        dash_stat(ui, "Threat alerts", &alerts_n.to_string(), if alerts_n > 0 { c_amber } else { c_dim })
-                            .on_hover_text("Alerts raised by a detection that are still in the ALERTS list. Status and setup notes don't count. Clear an alert once you've reviewed it.");
-                        dash_stat(ui, "Signals", &signals_n.to_string(), c_txt).on_hover_text(guide_tip("signal"));
-                    }));
-                    // DEFENSES (interactive)
-                    meas[0] = meas[0].max(dash_card(ui, w5, kpi_min, if decoy_on || soar_on { c_green } else { c_dim }, "DEFENSES", |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("DECEPTION").monospace().size(10.0).color(c_dim)).on_hover_text(guide_tip("deception"));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button(egui::RichText::new(if decoy_on { "disarm" } else { "arm" }).size(9.0)).clicked() {
-                                    act_decoy.set(true);
-                                }
-                                let (t, c) = if decoy_on { (format!("ON \u{00b7} {}", decoy_ports), c_green) } else { ("off".to_string(), c_dim) };
-                                ui.label(egui::RichText::new(t).monospace().size(11.0).color(c).strong());
-                            });
+                // ── Four numbers that matter ───────────────────────────
+                let (n4, w4) = dash_cols(max_w, 4, 240.0, gap);
+                let kpi_h = nat_kpi;
+                let mut kpis: Vec<Box<dyn FnOnce(&mut egui::Ui) -> f32 + '_>> = Vec::new();
+                kpis.push(Box::new(|ui: &mut egui::Ui| dash_tile(ui, w4, kpi_h, "connections", &records_n.to_string(), gold,
+                    &format!("from {} programs", programs_n), |ui| {
+                        ui.label(egui::RichText::new(format!("{} TCP \u{00B7} {} UDP \u{00B7} {} listening", active, udp, listening_n))
+                            .font(theme::mono(theme::FS_SM)).color(c_t2)).on_hover_text(guide_tip("tcp-udp"));
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), egui::Sense::hover());
+                        dash_mix_bar(ui.painter(), r, &[(mix.0, theme::SEV_CRITICAL), (mix.1, theme::COLOR_UNKNOWN),
+                            (mix.2, theme::COLOR_ROUTINE), (mix.3, theme::COLOR_FRIEND), (mix.4, theme::COLOR_LISTEN)]);
+                        resp.on_hover_text(format!("{} foe \u{00B7} {} unknown \u{00B7} {} routine \u{00B7} {} friend \u{00B7} {} listening",
+                            mix.0, mix.1, mix.2, mix.3, mix.4));
+                        ui.label(egui::RichText::new(format!("\u{25C6} {} foe \u{00B7} \u{25CB} {} unknown \u{00B7} \u{2014} {} routine \u{00B7} \u{25CF} {} friend",
+                            mix.0, mix.1, mix.2, mix.3)).font(theme::mono(theme::FS_XS)).color(c_dim));
+                    })));
+                kpis.push(Box::new(|ui: &mut egui::Ui| {
+                    let ncol = if open_cases.is_empty() { theme::COLOR_FRIEND } else { theme::SEV_HIGH };
+                    let sub = if open_cases.is_empty() { "all handled".to_string() }
+                              else { format!("{} incident \u{00B7} {} setup", incidents_n, open_cases.len() - incidents_n) };
+                    dash_tile(ui, w4, kpi_h, "needs you", &open_cases.len().to_string(), ncol, &sub, |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new("Ranked by how much it matters. Everything else is in the log.")
+                            .font(theme::mono(theme::FS_SM)).color(c_t2)).wrap());
+                        if dash_link(ui, "Open Action Center \u{2192}").clicked() { go_view.set(Some(MainView::Actions)); }
+                    })
+                }));
+                kpis.push(Box::new(|ui: &mut egui::Ui| dash_tile(ui, w4, kpi_h, "open doors", &doors_all.to_string(), c_txt,
+                    "ports listening", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let t = |s: String, c| egui::RichText::new(s).font(theme::mono(theme::FS_SM)).color(c);
+                            ui.label(t(format!("{} reach the internet", doors_inet), if doors_inet > 0 { theme::SEV_HIGH } else { c_t2 }));
+                            ui.label(t(format!(" \u{00B7} {} your network \u{00B7} {} this PC only", doors_net, doors_local), c_t2));
                         });
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("SOAR").monospace().size(10.0).color(c_dim)).on_hover_text(guide_tip("soar"));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button(egui::RichText::new(if soar_on { "disarm" } else { "arm" }).size(9.0)).clicked() {
-                                    act_soar.set(true);
-                                }
-                                let (t, c) = if soar_on { (format!("ARMED \u{00b7} {}/{}", soar_en, soar_total), c_green) } else { ("off".to_string(), c_dim) };
-                                ui.label(egui::RichText::new(t).monospace().size(11.0).color(c).strong());
-                            });
+                        if dash_link(ui, "See exposure \u{2192}").clicked() { go_tab.set(Some(BottomTab::Exposure)); }
+                    })));
+                kpis.push(Box::new(|ui: &mut egui::Ui| {
+                    let total_s = sensors.len().max(1);
+                    let pcol = if sensors_on == total_s { theme::COLOR_FRIEND } else if sensors_on * 2 >= total_s { theme::SEV_MEDIUM } else { theme::SEV_HIGH };
+                    dash_tile(ui, w4, kpi_h, "protection", &format!("{}/{}", sensors_on, total_s), pcol, "sensors working", |ui| {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
+                        theme::paint_evidence_bar(ui.painter(), r, sensors_on as f32 / total_s as f32, gold);
+                        let why = if sensors_off.is_empty() { "Every sensor is working.".to_string() }
+                                  else { format!("{} {} off.", join_and(&off_words), if off_words.len() == 1 { "is" } else { "are" }) };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new(why).font(theme::mono(theme::FS_SM)).color(c_t2));
+                            if !sensors_off.is_empty() && dash_link(ui, "Why?").on_hover_text("What failed or went stale, and how to fix each").clicked() {
+                                go_degraded.set(true);
+                            }
                         });
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("CANARY").monospace().size(10.0).color(c_dim));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let (t, c) = if canary_n == 0 {
-                                    ("none".to_string(), c_dim)
-                                } else if !canary_watched {
-                                    (format!("{} names \u{00b7} unwatched", canary_n), c_amber)
-                                } else {
-                                    (format!("{} names \u{00b7} files {}", canary_n, if canary_files { "on" } else { "off" }), c_green)
-                                };
-                                ui.label(egui::RichText::new(t).monospace().size(11.0).color(c).strong());
-                            });
-                        }).response.on_hover_text(canary_tip.as_str());
-                        dash_stat(ui, "Zero-Trust enforce", &zt_enforce.to_string(),
-                            if zt_enforce > 0 { c_green } else { c_dim }).on_hover_text(guide_tip("zero-trust"));
-                    }));
-                    // INTEL & IOC (interactive)
-                    meas[0] = meas[0].max(dash_card(ui, w5, kpi_min, c_udp, "INTEL & IOC", |ui| {
-                        dash_stat(ui, "Blocklist IPs", &blocklist.to_string(), c_txt).on_hover_text(guide_tip("intel"));
-                        dash_stat(ui, "IOC hashes", &ioc_h.to_string(), c_txt).on_hover_text(guide_tip("ioc"));
-                        dash_stat(ui, "IOC dom / ASN", &format!("{} / {}", ioc_d, ioc_a), c_txt).on_hover_text(guide_tip("ioc"));
-                        dash_stat(ui, "Friends / Foes", &format!("{} / {}", friends, foes_db), c_txt).on_hover_text(guide_tip("friends-list"));
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if ui.small_button(egui::RichText::new("reload").size(9.0)).clicked() { act_reload.set(true); }
-                            let ul = if updating { "updating\u{2026}" } else { "update lists" };
-                            if ui.small_button(egui::RichText::new(ul).size(9.0)).clicked() { act_update.set(true); }
-                        });
-                    }));
-                    // SYSTEM
-                    meas[0] = meas[0].max(dash_card(ui, w5, kpi_min, if elevated { c_green } else { c_foe }, "SYSTEM", |ui| {
-                        let (etxt, ecol) = if elevated { ("ELEVATED", c_green) } else { ("NOT ELEVATED", c_foe) };
-                        dash_stat(ui, "Privileges", etxt, ecol).on_hover_text(guide_tip("elevated"));
-                        dash_stat(ui, "Uptime", &uptime_str, c_txt);
-                        dash_stat(ui, "Conn rate", &format!("{:.1}/s", rate), c_txt);
-                        dash_stat(ui, "Live records", &records_n.to_string(), c_txt);
-                    }));
-                });
-                ui.add_space(gap);
+                    })
+                }));
+                dash_flow(ui, kpis, n4, gap, &mut meas[0]);
 
-                // ── Insight row: top incident, talkers, recent signals ───
-                let w3 = dash_col_w(ui, 3, gap);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    // TOP INCIDENT
-                    meas[1] = meas[1].max(dash_card(ui, w3, ins_min, c_amber, "TOP INCIDENT", |ui| {
-                        match &top {
-                            Some((sev, proc, score, chain)) => {
-                                let col = match *sev {
-                                    "CRITICAL" => c_foe,
-                                    "HIGH" => egui::Color32::from_rgb(255, 140, 60),
-                                    "MEDIUM" => c_amber,
-                                    _ => c_dim,
-                                };
-                                ui.label(egui::RichText::new(format!("[{}]  score {}", sev, score))
-                                    .monospace().size(12.0).color(col).strong());
-                                ui.label(egui::RichText::new(proc.as_str()).monospace().size(11.0).color(c_txt));
-                                ui.add_space(3.0);
-                                ui.label(egui::RichText::new(chain.as_str()).monospace().size(9.0).color(c_dim));
-                                ui.add_space(4.0);
-                                if ui.small_button(egui::RichText::new("view incidents \u{2192}")
-                                    .size(9.0).color(theme::COLOR_GOLD_BRIGHT)).clicked() {
-                                    go_incidents.set(true);
+                // ── Top incident · top talkers · where they go ─────────
+                let (n3, w3) = dash_cols(max_w, 3, 340.0, gap);
+                let ins_h = nat_ins;
+                let mut ins: Vec<Box<dyn FnOnce(&mut egui::Ui) -> f32 + '_>> = Vec::new();
+                ins.push(Box::new(|ui: &mut egui::Ui| {
+                    let tick = if top_inc.is_some() { theme::SEV_HIGH } else { theme::P_PHOSPHOR };
+                    dash_panel(ui, w3, ins_h, tick, |ui| {
+                        match &top_inc {
+                            Some((sev, score, title, steps, case_id)) => {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 12.0;
+                                    ui.label(theme::lbl("top incident"));
+                                    let tw = ui.painter().layout_no_wrap(format!("{} \u{00B7} {}", sev, score), theme::strong(10.5), theme::COLOR_INK).size().x + 34.0;
+                                    let (rr, _) = ui.allocate_exact_size(egui::vec2((ui.available_width() - tw).max(20.0), 7.0), egui::Sense::hover());
+                                    theme::paint_rule(ui.painter(), rr);
+                                    let col = match sev.as_str() { "Critical" => theme::SEV_CRITICAL, "High" => theme::SEV_HIGH, "Medium" => theme::SEV_MEDIUM, _ => c_dim };
+                                    theme::sev_tag(ui, &format!("{} \u{00B7} {}", sev, score), col);
+                                });
+                                ui.add(egui::Label::new(egui::RichText::new(title).font(theme::strong(16.0)).color(c_txt)).wrap());
+                                // The chain as a short timeline on a dashed rail.
+                                let top_y = ui.cursor().top();
+                                let step_w = ui.available_width() - 19.0 - 8.0;
+                                for (ts, text, tech, sev) in steps {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(19.0);
+                                        let mut job = egui::text::LayoutJob::default();
+                                        let f = |c| egui::TextFormat { font_id: theme::mono(theme::FS_SM + 0.5), color: c, ..Default::default() };
+                                        job.append(&fmt_hms(*ts).chars().take(5).collect::<String>(), 0.0, f(c_dim));
+                                        job.append(&format!(" {}", text), 0.0, f(c_txt));
+                                        if !tech.is_empty() { job.append(&format!(" \u{00B7} {}", tech), 0.0, f(c_dim)); }
+                                        job.wrap = egui::text::TextWrapping::truncate_at_width(step_w);
+                                        let r = ui.label(job).rect;
+                                        let m = if *sev >= 3 { theme::Mark::Foe } else if *sev >= 2 { theme::Mark::Friend } else { theme::Mark::Unknown };
+                                        let col = if *sev >= 3 { theme::SEV_CRITICAL } else if *sev >= 2 { theme::SEV_HIGH } else { theme::COLOR_UNKNOWN };
+                                        theme::paint_mark(ui.painter(), egui::pos2(r.left() - 14.0, r.center().y), 9.0, m, col);
+                                    });
                                 }
+                                let bot_y = ui.cursor().top() - 6.0;
+                                if bot_y > top_y {
+                                    let x = ui.min_rect().left() + 5.0;
+                                    dashed_vline(ui.painter(), x, top_y..=bot_y, theme::COLOR_HAIR_2);
+                                }
+                                if dash_link(ui, "Open the case file \u{2192}").clicked() { *go_case.borrow_mut() = Some(case_id.clone()); }
                             }
                             None => {
-                                ui.add_space(6.0);
-                                ui.label(egui::RichText::new("\u{2714} No correlated incidents")
-                                    .monospace().size(11.0).color(c_green));
-                                ui.label(egui::RichText::new("The environment is quiet.")
-                                    .monospace().size(9.0).color(c_dim));
+                                dash_head(ui, "top incident", None);
+                                ui.horizontal(|ui| {
+                                    let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 18.0), egui::Sense::hover());
+                                    theme::paint_mark(ui.painter(), r.center(), 8.0, theme::Mark::Friend, theme::COLOR_FRIEND);
+                                    ui.label(egui::RichText::new("No correlated incidents").font(theme::strong(16.0)).color(theme::COLOR_FRIEND));
+                                });
+                                ui.label(egui::RichText::new("When detections connect into a story (a swapped file, then a new country), it shows here as a timeline.")
+                                    .font(theme::mono(theme::FS_SM)).color(c_t2));
                             }
                         }
-                    }));
-                    // TOP TALKERS
-                    meas[1] = meas[1].max(dash_card(ui, w3, ins_min, theme::P_PHOSPHOR, "TOP TALKERS", |ui| {
-                        if top_talkers.is_empty() {
-                            ui.label(egui::RichText::new("no active connections").monospace().size(9.0).color(c_dim));
-                        }
-                        for (name, count) in &top_talkers {
-                            ui.horizontal(|ui| {
-                                // "<exited>" etc. are resolver placeholders, not process names.
-                                let placeholder = name.starts_with('<');
-                                let shown = if placeholder { format!("{} (unresolved PID)", name) } else { name.clone() };
-                                let short: String = shown.chars().take(34).collect();
-                                ui.label(egui::RichText::new(short).monospace().size(theme::FS_SM)
-                                    .color(if placeholder { c_dim } else { c_txt }));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(egui::RichText::new(count.to_string()).monospace().size(10.0)
-                                        .color(theme::P_PHOSPHOR).strong());
-                                });
-                            });
-                            let frac = *count as f32 / max_talk as f32;
-                            let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 3.0), egui::Sense::hover());
-                            ui.painter().rect_filled(bar, 0.0, DASH_TRACK);
-                            let fill = egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * frac, bar.height()));
-                            ui.painter().rect_filled(fill, 0.0, theme::COLOR_GOLD_BRIGHT);
-                            ui.add_space(3.0);
-                        }
-                    }));
-                    // RECENT SIGNALS
-                    meas[1] = meas[1].max(dash_card(ui, w3, ins_min, c_amber, "RECENT SIGNALS", |ui| {
-                        if recent.is_empty() {
-                            ui.label(egui::RichText::new("no signals yet \u{2014} all clear").monospace().size(9.0).color(c_dim));
-                        }
-                        for (tag, detail) in &recent {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                ui.label(egui::RichText::new(format!("[{}]", tag)).monospace().size(theme::FS_XS).color(c_amber));
-                                // Elide to the card's width rather than a fixed char count.
-                                ui.add(egui::Label::new(egui::RichText::new(detail.as_str())
-                                    .monospace().size(theme::FS_XS).color(c_txt)).truncate())
-                                    .on_hover_text(detail.as_str());
-                            });
-                        }
-                    }));
-                });
-                ui.add_space(gap);
+                    })
+                }));
+                ins.push(Box::new(|ui: &mut egui::Ui| dash_panel(ui, w3, ins_h, theme::P_PHOSPHOR, |ui| {
+                    dash_head(ui, "top talkers", Some("conversations"));
+                    if talker_marks.is_empty() {
+                        ui.label(egui::RichText::new("No live conversations.").font(theme::mono(theme::FS_SM)).color(c_dim));
+                    }
+                    for (name, n, m, svcs) in &talker_marks {
+                        let placeholder = name.starts_with('<');
+                        let shown = if placeholder { format!("{} (program not named)", name) }
+                                    else if *svcs > 0 { format!("{} \u{00B7} {} service{}", name, svcs, if *svcs == 1 { "" } else { "s" }) }
+                                    else { name.clone() };
+                        let r = dash_bar_row(ui, Some(*m), &shown, &n.to_string(), *n as f32 / max_talk as f32,
+                            if placeholder { c_dim } else { c_txt }, m.colors().0.gamma_multiply(0.8), 0.0);
+                        if r.clicked() && !placeholder { *go_search.borrow_mut() = Some(format!("proc:{}", name)); }
+                        r.on_hover_text(if placeholder { "Windows won't name this program without Administrator, or it already exited." } else { "Show its connections in the Monitor" });
+                    }
+                })));
+                ins.push(Box::new(|ui: &mut egui::Ui| dash_panel(ui, w3, ins_h, theme::P_PHOSPHOR, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.label(theme::lbl("where they go"));
+                        let lw = ui.painter().layout_no_wrap("Map \u{2192}".into(), theme::mono(theme::FS_SM), gold).size().x + 12.0;
+                        let (rr, _) = ui.allocate_exact_size(egui::vec2((ui.available_width() - lw).max(20.0), 7.0), egui::Sense::hover());
+                        theme::paint_rule(ui.painter(), rr);
+                        if dash_link(ui, "Map \u{2192}").clicked() { go_view.set(Some(MainView::Map)); }
+                    });
+                    if origins.is_empty() {
+                        ui.label(egui::RichText::new("No located addresses yet. (Locations come from the GeoIP database on this computer.)")
+                            .font(theme::mono(theme::FS_SM)).color(c_dim));
+                    }
+                    for (cc, label, n) in &origins {
+                        dash_bar_row(ui, None, &format!("{:<4}{}", cc, label), &n.to_string(), *n as f32 / max_cc as f32, c_txt,
+                            theme::P_PHOSPHOR.gamma_multiply(0.7), 40.0);
+                    }
+                })));
+                dash_flow(ui, ins, n3, gap, &mut meas[1]);
 
-                // ── Composition row: traffic mix + top origins + NEW TODAY ─
-                let w2 = dash_col_w(ui, 3, gap);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    // TRAFFIC COMPOSITION
-                    meas[2] = meas[2].max(dash_card(ui, w2, cmp_min, c_udp, "TRAFFIC COMPOSITION", |ui| {
-                        ui.label(egui::RichText::new("CLASSIFICATION").monospace().size(8.0).color(c_dim));
-                        let (r1, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 11.0), egui::Sense::hover());
-                        dash_stacked_bar(ui.painter(), r1,
-                            &[(cls_friend, c_green), (cls_routine, theme::COLOR_ROUTINE), (cls_unexpl, c_gold),
-                              (cls_unident, egui::Color32::from_rgb(120, 104, 60)),
-                              (cls_foe, c_foe), (cls_endpts, egui::Color32::from_rgb(60, 58, 50))]);
-                        ui.add_space(2.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.label(egui::RichText::new(format!("\u{25CF} {} friend", cls_friend)).monospace().size(8.5).color(c_green));
-                            ui.label(egui::RichText::new(format!("\u{25CF} {} routine", cls_routine)).monospace().size(8.5).color(theme::COLOR_ROUTINE))
-                                .on_hover_text(guide_tip("routine"));
-                            ui.label(egui::RichText::new(format!("\u{25CF} {} unexplained", cls_unexpl)).monospace().size(8.5).color(c_gold))
-                                .on_hover_text(guide_tip("unknown"));
-                            if cls_unident > 0 {
-                                ui.label(egui::RichText::new(format!("\u{25CF} {} unidentified", cls_unident)).monospace().size(8.5)
-                                    .color(egui::Color32::from_rgb(150, 130, 80)))
-                                    .on_hover_text("Programs Windows won't name without Administrator, and Windows' own leftover sockets.");
-                            }
-                            ui.label(egui::RichText::new(format!("\u{25CF} {} foe", cls_foe)).monospace().size(8.5).color(c_foe));
-                            ui.label(egui::RichText::new(format!("\u{25CF} {} endpoints", cls_endpts)).monospace().size(8.5).color(c_dim))
-                                .on_hover_text("UDP and listening sockets \u{2014} no single remote peer to judge.");
-                        });
-                        ui.add_space(7.0);
-                        ui.label(egui::RichText::new("PROTOCOL").monospace().size(8.0).color(c_dim));
-                        let (r2, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 11.0), egui::Sense::hover());
-                        dash_stacked_bar(ui.painter(), r2,
-                            &[(active, theme::P_PHOSPHOR), (udp, c_udp)]);
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.label(egui::RichText::new(format!("\u{25CF} {} TCP", active)).monospace().size(8.5).color(theme::P_PHOSPHOR));
-                            ui.label(egui::RichText::new(format!("\u{25CF} {} UDP", udp)).monospace().size(8.5).color(c_udp));
-                        });
-                    }));
-                    // TOP ORIGINS
-                    meas[2] = meas[2].max(dash_card(ui, w2, cmp_min, c_teal, "TOP ORIGINS", |ui| {
-                        if countries.is_empty() {
-                            ui.label(egui::RichText::new("no geolocated peers yet").monospace().size(9.0).color(c_dim));
-                        }
-                        for (name, count) in &countries {
-                            ui.horizontal(|ui| {
-                                let short: String = name.chars().take(26).collect();
-                                ui.label(egui::RichText::new(short).monospace().size(9.5).color(c_txt));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(egui::RichText::new(count.to_string()).monospace().size(10.0)
-                                        .color(egui::Color32::from_rgb(120, 200, 220)).strong());
-                                });
-                            });
-                            let frac = *count as f32 / max_cc as f32;
-                            let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 3.0), egui::Sense::hover());
-                            ui.painter().rect_filled(bar, 0.0, DASH_TRACK);
-                            let fill = egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * frac, bar.height()));
-                            ui.painter().rect_filled(fill, 0.0, c_teal);
-                            ui.add_space(3.0);
-                        }
-                    }));
-                    // NEW TODAY (G3): change, not alarm. Fresh lines fade in.
-                    meas[2] = meas[2].max(dash_card(ui, w2, cmp_min, theme::P_PHOSPHOR, "NEW TODAY", |ui| {
-                        if new_today.is_empty() {
-                            ui.add_space(4.0);
-                            ui.label(egui::RichText::new("\u{2714} Nothing new today").monospace().size(theme::FS_SM).color(c_green));
-                            ui.label(egui::RichText::new("Every program, destination, device and network is one ThoughtSlayer has seen before.")
-                                .monospace().size(theme::FS_XS).color(c_dim));
-                        }
-                        let mut fading = false;
-                        for (ts, kind, text) in new_today.iter().take(7) {
-                            let age = (now - ts).max(0.0) as f32;
+                // ── New today ─────────────────────────────────────────
+                theme::panel(ui, |ui| {
+                    ui.set_width(max_w - 30.0);
+                    dash_head(ui, "new today", Some(&format!("{} change{}", new_today.len(), if new_today.len() == 1 { "" } else { "s" })));
+                    if new_today.is_empty() {
+                        ui.label(egui::RichText::new("Nothing new today: every program, destination, device and network is one ThoughtSlayer has seen before.")
+                            .font(theme::mono(theme::FS_SM)).color(c_t2));
+                    }
+                    let cols = if max_w > 1000.0 { 2 } else { 1 };
+                    let mut fading = false;
+                    let shown: Vec<_> = new_today.iter().take(8).collect();
+                    let rows = (shown.len() + cols - 1) / cols.max(1);
+                    ui.columns(cols, |c| {
+                        for (i, (ts, kind, text)) in shown.iter().enumerate() {
+                            let col_i = (i / rows.max(1)).min(cols - 1);
+                            let ui = &mut c[col_i];
+                            let age = (now - *ts).max(0.0) as f32;
                             let a = (age / 1.2).clamp(0.0, 1.0);
                             if a < 1.0 { fading = true; }
-                            let fade = |c: egui::Color32| egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a * 255.0) as u8);
                             let tag_col = match kind {
-                                FirstKind::Program => theme::P_PHOSPHOR,
+                                FirstKind::Program => c_t2,
                                 FirstKind::Destination => theme::COLOR_UNKNOWN,
-                                FirstKind::Device | FirstKind::Network => c_teal,
+                                FirstKind::Device | FirstKind::Network => theme::COLOR_LISTEN,
                                 FirstKind::RoadsOut => theme::SEV_HIGH,
                                 FirstKind::Download => theme::SEV_MEDIUM,
-                                FirstKind::Startup => theme::COLOR_GOLD_BRIGHT,
+                                FirstKind::Startup => theme::COLOR_UNKNOWN,
                             };
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                ui.label(egui::RichText::new(fmt_hms(*ts).chars().take(5).collect::<String>())
-                                    .monospace().size(theme::FS_XS).color(fade(c_dim)));
-                                ui.label(egui::RichText::new(kind.tag()).monospace().size(theme::FS_XS).color(fade(tag_col)));
-                                ui.add(egui::Label::new(egui::RichText::new(text.as_str()).monospace().size(theme::FS_XS)
-                                    .color(fade(c_txt))).truncate()).on_hover_text(text.as_str());
-                            });
+                            let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 27.0), egui::Sense::hover());
+                            let p = ui.painter();
+                            let y = row.center().y;
+                            p.text(egui::pos2(row.left(), y), egui::Align2::LEFT_CENTER, fmt_hms(*ts).chars().take(5).collect::<String>(),
+                                theme::mono(theme::FS_SM), c_dim.gamma_multiply(a));
+                            let kg = theme::spaced(p, kind.tag(), theme::mono(theme::FS_SM), tag_col.gamma_multiply(a), 0.7);
+                            p.galley(egui::pos2(row.left() + 54.0, y - kg.size().y / 2.0), kg, tag_col.gamma_multiply(a));
+                            let tg = crate::ui::grid::elided(p, text, c_t2.gamma_multiply(a), theme::FS_SM, row.width() - 54.0 - 122.0);
+                            p.galley(egui::pos2(row.left() + 54.0 + 122.0, y - tg.size().y / 2.0), tg, c_t2.gamma_multiply(a));
+                            dashed_hline(p, row.x_range(), row.bottom() - 0.5, theme::P_PHOSPHOR.gamma_multiply(0.1));
                         }
-                        if new_today.len() > 7 {
-                            ui.label(egui::RichText::new(format!("+{} more today", new_today.len() - 7)).monospace().size(theme::FS_XS).color(c_dim));
-                        }
-                        if fading { ui.ctx().request_repaint_after(std::time::Duration::from_millis(33)); }
-                    }));
+                    });
+                    if new_today.len() > 8 {
+                        ui.label(egui::RichText::new(format!("+{} more today", new_today.len() - 8)).font(theme::mono(theme::FS_XS)).color(c_dim));
+                    }
+                    if fading { ui.ctx().request_repaint_after(std::time::Duration::from_millis(33)); }
                 });
-                ui.add_space(4.0);
-                content_h = ui.min_rect().bottom() - top_y;
+                ui.add_space(14.0);
+                });
+                });
             });
 
         // Feed this frame's measurements back for next frame's layout.
         self.dash_row_nat = meas;
-        self.dash_nat_total = (content_h - extra).max(0.0);
+        // The intro's verdict flies to where the hero's answer is (board H).
+        if let Some(p) = hero_at.get() { if !self.boot.is_done() { self.boot.set_target(p, theme::FS_DISPLAY_LG); } }
 
         // ── Apply deferred actions ─────────────────────────────────
-        if act_decoy.get() { self.toggle_deception(); }
-        if act_check.get() { let t = ui.input(|i| i.time); self.run_safety_check(t); }
-        if act_soar.get() { self.toggle_soar(); }
-        if act_reload.get() { self.reload_intel(); }
-        if act_update.get() && self.blocklist_rx.is_none() { self.start_blocklist_update(); }
-        if go_incidents.get() {
-            // The bottom tabs only exist in MONITOR view — switching the tab alone
-            // left the user on the dashboard with nothing visibly happening.
-            self.bottom_tab = BottomTab::Incidents;
-            self.view = MainView::Monitor;
+        if let Some(v) = go_view.get() { if v == MainView::Guide { self.open_guide(); } else { self.view = v; } }
+        if let Some(t) = go_tab.get() { self.bottom_tab = t; self.dock_open = true; self.view = MainView::Monitor; }
+        if let Some(id) = go_case.into_inner() { self.action_view.select(id); self.view = MainView::Actions; }
+        if let Some(g) = go_guide.get() { self.explain(g); }
+        if let Some(s) = go_search.into_inner() { self.table.search = s; self.view = MainView::Monitor; }
+        if go_degraded.get() { self.degraded_open = true; }
+        // The hero's action: run it (and offer the undo), or — when it must ask
+        // first — open its case where the Action Center asks.
+        if let Some((a, case_id)) = go_act.into_inner() {
+            if a.risk() == ac::Risk::Confirm && !matches!(a, Action::Freeze { .. }) {
+                self.action_view.select(case_id);
+                self.view = MainView::Actions;
+            } else {
+                let logged = a.is_logged();
+                let (title, sub) = undo_words(&a);
+                self.last_action_record = None;
+                self.run_action(a);
+                match (logged, self.last_action_record) {
+                    (true, Some(id)) => self.push_undo_toast(title, sub, id, now),
+                    _ => if let Some((note, ok)) = self.action_view.note.clone() {
+                        self.push_toast(note, if ok { theme::COLOR_GOLD_BRIGHT } else { theme::SEV_MEDIUM }, now);
+                    },
+                }
+            }
         }
     }
 
@@ -3820,7 +5781,7 @@ impl ThoughtSlayerApp {
             | SignalKind::KernelBlock | SignalKind::BinarySwap | SignalKind::CanaryName
             | SignalKind::IdentityShift | SignalKind::BrowserDebug => AlertTag::Foe,
             SignalKind::NetPathChange | SignalKind::SideloadEgress | SignalKind::BrowserSecrets
-            | SignalKind::ClipboardSwap
+            | SignalKind::ClipboardSwap | SignalKind::GhostThread | SignalKind::PasteTrap | SignalKind::Muzzled
                 if sig.severity >= 75 => AlertTag::Foe,
             SignalKind::HoneypotFlag | SignalKind::Beaconing | SignalKind::MinerSignature => AlertTag::Honeypot,
             SignalKind::PolicyViolation => AlertTag::Policy,
@@ -3829,8 +5790,12 @@ impl ThoughtSlayerApp {
         // A6: a rule you created silences this alert (the signal still feeds
         // correlation and playbooks — a real incident still surfaces).
         if !sig.process.is_empty() {
+            // The signal's own process when it names one: a same-named program
+            // elsewhere must never lend its publisher (an unsigned copy would
+            // borrow the real one's rule and go silent).
+            let by_pid = sig.pid > 4;
             let publisher = self.records.iter()
-                .find(|r| (sig.pid > 4 && r.pid == sig.pid) || r.process_name.eq_ignore_ascii_case(&sig.process))
+                .find(|r| if by_pid { r.pid == sig.pid } else { r.process_name.eq_ignore_ascii_case(&sig.process) })
                 .filter(|r| r.signed && !r.sig_pending).map(|r| r.signer.clone())
                 // A program with no connections (a clipboard tool, a file opener):
                 // its own file's verdict, if known.
@@ -3934,7 +5899,7 @@ impl ThoughtSlayerApp {
         }
         i.dns = if r.inbound {
             DnsFact::NotApplicable
-        } else if !self.etw.is_available() {
+        } else if !self.etw.dns_on() {
             DnsFact::NoTelemetry
         } else {
             let host = || self.dns_prov.host_of(&r.key.remote_addr).map(str::to_string)
@@ -3951,6 +5916,12 @@ impl ThoughtSlayerApp {
             }
         };
         i.habit = r.habit;
+        i.spread = crate::core::prevalence::as_number(&r.geo.asn)
+            .and_then(|asn| self.prevalence.spread(asn, r.first_seen));
+        i.cadence = self.beacons.cadence(&r.key);
+        // Judged only for connections seen opening (not already open at start).
+        i.server_first = (!r.inbound && r.first_seen > self.session_start + crate::core::shape::FRESH_AFTER_SECS
+            && self.shape.server_first(&r.key) == Some(true)).then_some(r.key.remote_port);
         i.intent = r.intent;
         i.program = r.process_name.clone();
         i.infra = crate::core::infra::classify(&r.geo.asn);
@@ -3960,6 +5931,11 @@ impl ThoughtSlayerApp {
                 _ => None,
             };
             i.affinity = crate::core::infra::publisher_affinity(&r.signer, &r.geo.asn, host);
+            if !r.signer.trim().is_empty() {
+                i.publisher_net = crate::core::prevalence::as_number(&r.geo.asn)
+                    .and_then(|asn| self.prevalence.publisher_net(&r.signer, asn, now))
+                    .map(|f| (r.signer.trim().to_string(), f));
+            }
         }
         let org: String = r.geo.asn.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
         i.network = match (org.is_empty(), r.geo.country_code.is_empty()) {
@@ -3974,10 +5950,37 @@ impl ThoughtSlayerApp {
         if let Some(c) = r.verdict_reason.strip_prefix(CONTESTED_PREFIX) {
             i.contested = Some(c.to_string());
         }
+        // On the ipsum feed, but on too few of its source lists to be a
+        // threat-list hit: stated with its confidence, and it keeps the
+        // connection from reading ROUTINE.
+        if i.intel.is_none() {
+            if let Some(n) = self.tracker.threat_intel.as_deref().and_then(|t| t.weak_listing(&r.key.remote_addr)) {
+                i.extra.push(Factor { weight: -25, text: format!(
+                    "on {} threat list{} out of the 30+ one feed gathers \u{2014} low confidence (three or more would make it a FOE)",
+                    n, if n == 1 { "" } else { "s" }) });
+            }
+        }
         if r.verdict_reason == FRIEND_PROCESS_MISMATCH {
             i.extra.push(Factor { weight: -10, text: "on your trusted-programs list by name, but this copy isn't the program you trusted".into() });
         }
+        // The Windows service that owns this socket: what it is, and whether
+        // its code hides in svchost (T1543.003).
+        if let Some((s, Some(id))) = self.service_of(r) {
+            if let Some((weight, text)) = crate::core::service_identity::judge(id, &s.display, &crate::core::identity::system_drive()) {
+                i.extra.push(Factor { weight, text });
+            }
+        }
         i
+    }
+
+    /// A program on the trusted list may be trusted *as this file*: one you
+    /// trusted from the MONITOR only while its path and signer are unchanged;
+    /// one listed by name only while it is the program's usual identity.
+    fn program_trust_ok(&self, name: &str, path: &str, signed: bool, signer: &str) -> bool {
+        match self.tracker.program_trust(name) {
+            Some(t) => t.matches(path, signed, signer),
+            None => self.identity.trust_ok(path, signed, signer),
+        }
     }
 
     /// Re-weigh one record's evidence (cheap; only called when a fact changed).
@@ -4050,10 +6053,13 @@ impl ThoughtSlayerApp {
             if severity >= 80 { sound::play_foe_alert(); }
         }
         // Trusted-by-name rows waiting for this verdict: grant or refuse now.
-        let ok = self.identity.trust_ok(path, signed, signer);
+        let ok_for: HashMap<String, bool> = self.records.iter()
+            .filter(|r| r.process_path == path && r.verdict_reason == FRIEND_PROCESS_PENDING)
+            .map(|r| (r.process_name.clone(), self.program_trust_ok(&r.process_name, path, signed, signer)))
+            .collect();
         let mut changed: Vec<(ConnectionKey, Classification)> = Vec::new();
         for r in self.records.iter_mut().filter(|r| r.process_path == path && r.verdict_reason == FRIEND_PROCESS_PENDING) {
-            if ok {
+            if ok_for.get(&r.process_name).copied().unwrap_or(false) {
                 r.classification = Classification::Friend;
                 r.verdict_reason = FRIEND_PROCESS_REASON.to_string();
                 changed.push((r.key.clone(), Classification::Friend));
@@ -4086,6 +6092,97 @@ impl ThoughtSlayerApp {
     /// Quit was requested while programs are frozen (A1): keep them frozen
     /// (their network jail stays; THAW is offered again at the next start),
     /// thaw them all first, or stay.
+    /// Whether a tray icon exists to keep watching from.
+    fn tray_available(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        { self.tray_icon.is_some() }
+        #[cfg(not(target_os = "windows"))]
+        { false }
+    }
+
+    /// Hide the window into the tray; watching carries on.
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        #[cfg(target_os = "windows")]
+        { self.window_hidden = true; }
+    }
+
+    /// The window's X: keep watching from the tray (recommended) or quit.
+    fn show_close_prompt(&mut self, ctx: &egui::Context) {
+        if !self.close_prompt { return; }
+        #[derive(PartialEq)]
+        enum Go { None, Do, Cancel }
+        let mut go = Go::None;
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("close_scrim")).order(egui::Order::Foreground).fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let r = ui.allocate_rect(screen, egui::Sense::click());
+                ui.painter().rect_filled(screen, 0.0, egui::Color32::from_rgba_premultiplied(2, 2, 1, 170));
+                if r.clicked() { go = Go::Cancel; }
+            });
+        egui::Area::new(egui::Id::new("close_prompt")).order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                theme::panel_with(ui, theme::panel_frame().inner_margin(egui::Margin::same(20.0)), theme::P_PHOSPHOR, |ui| {
+                    ui.set_width(430.0);
+                    ui.spacing_mut().item_spacing.y = 12.0;
+                    // Board F: the question in the display face, two choices, remember.
+                    let g = theme::spaced(ui.painter(), "CLOSE THOUGHTSLAYER?", theme::display(30.0), theme::COLOR_GOLD_BRIGHT, 1.2);
+                    let (tr, _) = ui.allocate_exact_size(g.size(), egui::Sense::hover());
+                    ui.painter().galley_with_override_text_color(tr.min - egui::vec2(1.0, 0.0), g.clone(), theme::P_FRINGE_RED);
+                    ui.painter().galley_with_override_text_color(tr.min + egui::vec2(1.0, 0.0), g.clone(), theme::P_FRINGE_CYAN);
+                    ui.painter().galley(tr.min, g, theme::COLOR_GOLD_BRIGHT);
+                    for (tray, title, rec, sub) in [
+                        (true, "Keep watching from the tray", " \u{00B7} recommended", "The window closes; protection keeps running. Alerts still reach you."),
+                        (false, "Quit and stop watching", "", "Frozen programs stay frozen. Your blocks stay until you lift them; automatic ones end now."),
+                    ] {
+                        let on = self.close_pick_tray == tray;
+                        let mut sjob = egui::text::LayoutJob::single_section(sub.to_string(),
+                            egui::TextFormat { font_id: theme::mono(theme::FS_SM), color: theme::COLOR_TEXT_2, line_height: Some(17.0), ..Default::default() });
+                        sjob.wrap.max_width = 430.0 - 52.0;
+                        let sg = ui.painter().layout_job(sjob);
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(430.0, 46.0 + sg.size().y), egui::Sense::click());
+                        let p = ui.painter();
+                        p.rect_filled(r, 4.0, if on { egui::Color32::from_rgb(28, 23, 9) } else { theme::COLOR_PANEL });
+                        p.rect_stroke(r, 4.0, egui::Stroke::new(1.0_f32, if on { theme::COLOR_GOLD_BRIGHT } else if resp.hovered() { theme::COLOR_HAIR_2 } else { theme::COLOR_HAIR }));
+                        let c = egui::pos2(r.left() + 20.0, r.top() + 22.0);
+                        p.circle_stroke(c, 7.5, egui::Stroke::new(1.5_f32, if on { theme::COLOR_GOLD_BRIGHT } else { theme::COLOR_HAIR_2 }));
+                        if on { p.circle_filled(c, 4.0, theme::COLOR_GOLD_BRIGHT); }
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(title, 0.0, egui::TextFormat { font_id: theme::strong(theme::FS_MD), color: theme::COLOR_TEXT, ..Default::default() });
+                        job.append(rec, 0.0, egui::TextFormat { font_id: theme::mono(theme::FS_MD), color: theme::COLOR_GOLD_BRIGHT, ..Default::default() });
+                        let tg = p.layout_job(job);
+                        p.galley(egui::pos2(r.left() + 40.0, r.top() + 13.0), tg, theme::COLOR_TEXT);
+                        p.galley(egui::pos2(r.left() + 40.0, r.top() + 35.0), sg, theme::COLOR_TEXT_2);
+                        if resp.clicked() { self.close_pick_tray = tray; }
+                    }
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.close_remember, egui::RichText::new("Don\u{2019}t ask again").font(theme::mono(12.5)).color(theme::COLOR_TEXT_2))
+                            .on_hover_text("Remember this choice. The tray icon's menu can always quit.");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let label = if self.close_pick_tray { "Close to tray" } else { "Quit" };
+                            if theme::button(ui, theme::Btn::Primary, label, false, true).clicked() { go = Go::Do; }
+                            if theme::button(ui, theme::Btn::Quiet, "Cancel", false, true).clicked() { go = Go::Cancel; }
+                        });
+                    });
+                });
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) { go = Go::Cancel; }
+        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) { go = Go::Do; }
+        match go {
+            Go::None => {}
+            Go::Cancel => self.close_prompt = false,
+            Go::Do => {
+                self.close_prompt = false;
+                if self.close_remember { self.close_choice = Some(self.close_pick_tray); self.save_session_state(); }
+                if self.close_pick_tray { self.hide_to_tray(ctx); }
+                else if self.freezer.suspended_count() > 0 && !self.quit_confirmed { self.quit_prompt = true; }
+                else { self.perform_quit(ctx); }
+            }
+        }
+    }
+
     fn show_quit_prompt(&mut self, ctx: &egui::Context) {
         if !self.quit_prompt { return; }
         let frozen: Vec<(u32, String, String)> = {
@@ -4151,6 +6248,14 @@ impl ThoughtSlayerApp {
     /// THAW (A1): resume a frozen program and lift its network jail. `why`
     /// words the history line ("by you", "automatically …", "undo").
     fn thaw_process(&mut self, pid: u32, why: &str) -> (String, bool) {
+        // A frozen program that exited (its PID maybe reused since) is never
+        // resumed: that would resume whatever runs under the PID now.
+        let name = self.freezer.get(pid).map(|f| f.name.clone()).unwrap_or_default();
+        self.freezer.reconcile(ProcessResolver::process_start_unix, crate::core::containment::is_gone);
+        if self.freezer.get(pid).is_none() && !name.is_empty() {
+            self.records_gen = self.records_gen.wrapping_add(1);
+            return (format!("{} (pid {}) had already exited \u{2014} nothing to thaw", name, pid), true);
+        }
         match self.freezer.thaw(pid) {
             Ok(f) => {
                 let lift = if f.jailed || (!f.path.is_empty() && self.is_elevated) {
@@ -4174,9 +6279,22 @@ impl ThoughtSlayerApp {
         for snap in self.netpath_watch.drain() {
             // A new network: read its kind (public / private) again now.
             if snap.network_changed { self.fw_state_at = 0.0; }
+            self.net_infra = snap.adapters.iter()
+                .flat_map(|a| a.gateways.iter().chain(a.dns.iter()))
+                .map(|ip| crate::utils::net::normalize_ip(ip))
+                .filter(|ip| !ip.is_empty())
+                .collect();
             let findings = self.netpath.on_snapshot(&snap, now);
             self.raise_netpath(findings, now);
         }
+    }
+
+    /// The router or a DNS server of a network this PC is on. No automatic
+    /// block (tripwire, SOAR) lands on one: a machine-wide block there cuts
+    /// this PC off its own network. The alert is still raised, and blocking
+    /// it by hand stays possible.
+    fn is_net_infra(&self, ip: &str) -> bool {
+        self.net_infra.contains(&crate::utils::net::normalize_ip(ip))
     }
 
     /// "In use: DB-IP City Lite · 2026-09-01 (27 days old) · downloaded —
@@ -4334,8 +6452,9 @@ impl ThoughtSlayerApp {
                     let mut v: Vec<String> = doors.iter()
                         .filter(|d| d.reach.open_to_others()
                             && if d.tcp { target.tcp.contains(&d.port) } else { target.udp.contains(&d.port) })
-                        .map(|d| match self.table.services.get(&d.pid) {
-                            Some(s) if crate::core::process_resolver::is_placeholder_name(&d.name) => s.label.clone(),
+                        .map(|d| match (self.table.socket_svcs.get(&(d.pid, !d.tcp, d.port)), self.table.services.get(&d.pid)) {
+                            (Some(n), _) => n.clone(),
+                            (None, Some(s)) if crate::core::process_resolver::is_placeholder_name(&d.name) => s.label.clone(),
                             _ => d.name.clone(),
                         })
                         .collect();
@@ -4356,8 +6475,15 @@ impl ThoughtSlayerApp {
                     if !hosts.iter().any(|x| x.eq_ignore_ascii_case(h)) { hosts.push(h.clone()); }
                 }
                 i.ip_hosts = hosts;
+                // A Kick names the programs that stay connected: never the
+                // ones whose connections it cuts.
+                let cut: std::collections::HashSet<&str> = match a {
+                    Action::Kick(keys) => self.records.iter().filter(|r| keys.contains(&r.key)).map(|r| r.process_name.as_str()).collect(),
+                    _ => Default::default(),
+                };
                 let mut now_progs: Vec<String> = self.records.iter()
-                    .filter(|r| r.key.remote_addr == ip && !matches!(r.state.as_str(), "CLOSED" | "TIME_WAIT"))
+                    .filter(|r| r.key.remote_addr == ip && !matches!(r.state.as_str(), "CLOSED" | "TIME_WAIT")
+                        && !cut.contains(r.process_name.as_str()))
                     .map(|r| r.process_name.clone()).collect();
                 now_progs.sort();
                 now_progs.dedup();
@@ -4388,7 +6514,7 @@ impl ThoughtSlayerApp {
             self.loopback_watch.browser_serving(&me);
             let client_key = ConnectionKey {
                 protocol: r.key.protocol.clone(), local_addr: r.key.remote_addr.clone(), local_port: r.key.remote_port,
-                remote_addr: r.key.local_addr.clone(), remote_port: r.key.local_port,
+                remote_addr: r.key.local_addr.clone(), remote_port: r.key.local_port, owner: 0,
             };
             if let Some(&ci) = self.record_map.get(&client_key) {
                 pairs.push((ci, r.pid, r.process_name.clone(), r.key.local_port));
@@ -4398,6 +6524,10 @@ impl ThoughtSlayerApp {
         }
         for (ci, bpid, bname, port) in pairs {
             let Some(c) = self.records.get(ci) else { continue };
+            // Its signature is still being checked: judged when the verdict
+            // lands (drain_file_intel calls back here). Judged now, an unsigned
+            // stealer named like a debugging tool got the quiet note for good.
+            if c.sig_pending && !c.process_path.is_empty() { continue; }
             let side = Side { pid: c.pid, name: &c.process_name, local_port: c.key.local_port,
                               remote_port: c.key.remote_port, inbound: c.inbound, signed: sig(c), chain: &c.spawn_chain };
             let Some(f) = self.loopback_watch.judge(&side, bpid, &bname, port) else { continue };
@@ -4419,6 +6549,37 @@ impl ThoughtSlayerApp {
             Some((Some(m), created)) if m.from_internet() =>
                 created.map_or(true, |c| now - c < crate::core::evidence::FRESH_DOWNLOAD_SECS),
             _ => false,
+        }
+    }
+
+    /// A connection made by a thread that started outside every loaded program
+    /// file (GHOST-THREAD, `core/ghost.rs`). Once per program per session. A
+    /// known injector's own stub (Windhawk) is one calm line per tool, not a
+    /// signal: it must not count against the programs it patches.
+    fn raise_ghost(&mut self, pid: u32, tid: u32, remote: String, port: u16, image: Option<String>,
+                   verdict: crate::core::ghost::Verdict, now: f64) {
+        use crate::core::ghost::Verdict;
+        if self.ghost_seen.len() >= 4096 { self.ghost_seen.clear(); }
+        // Named from the file read at the connect; without one it stays unnamed
+        // (by now the PID may belong to another program).
+        let name = image.as_deref().map(identity::exe_name).filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("an unnamed program (pid {})", pid));
+        match verdict {
+            // A known injector's own stub: once per tool and program, as information.
+            Verdict::Injector(tool) => {
+                if self.ghost_seen.insert(format!("tool|{}|{}", tool, name.to_ascii_lowercase())) {
+                    self.alerts.push(format!("{} injected code into {} (it went online) \u{2014} a tool installed on this PC; its stub isn't treated as an intruder",
+                        tool, name), AlertTag::Info);
+                }
+            }
+            Verdict::Ghost { severity, why } => {
+                if !self.ghost_seen.insert(format!("pid|{}|{}", pid, name.to_ascii_lowercase())) { return; }
+                let detail = format!("GHOST-THREAD: {} (pid {}, thread {}) reached {}:{} from code inside it that isn't part of any program file \u{2014} {}",
+                    name, pid, tid, remote, port, why);
+                self.emit_signal(SecuritySignal::new(now, pid, name.clone(), Some(remote), SignalKind::GhostThread, severity, detail));
+                if severity >= 75 { self.push_toast(format!("\u{26A0} GHOST-THREAD: hidden code inside {} went online", name), theme::COLOR_FOE, now); }
+                if severity >= 80 { sound::play_foe_alert(); }
+            }
         }
     }
 
@@ -4509,11 +6670,17 @@ impl ThoughtSlayerApp {
                         self.push_threat_alert(now,
                             format!("\u{1F916} [{}] SOAR block skipped (not elevated): {}", a.playbook, ip),
                             AlertTag::Warn);
+                    } else if self.is_net_infra(&ip) {
+                        self.push_threat_alert(now,
+                            format!("\u{1F916} [{}] SOAR block held back: {} is this network's router or DNS server \u{2014} blocking it would cut this PC off", a.playbook, ip),
+                            AlertTag::Warn);
+                        self.soar_audit(&format!("BLOCK ip={} playbook={} result=\"held back: router or DNS server\"", ip, a.playbook));
                     } else if !self.queue_block(&ip, None, FwOrigin::Soar { playbook: a.playbook.clone() }) {
                         // Already blocked (or a block is in flight) — nothing to run.
                         self.soar_audit(&format!("BLOCK ip={} playbook={} result=\"already blocked / in progress\"", ip, a.playbook));
                     }
                 }
+                ActionKind::ContainTree => self.contain_tree(&a, now),
                 ActionKind::KillProcess => {
                     if is_protected_process(&a.process) {
                         self.push_threat_alert(now,
@@ -4529,6 +6696,21 @@ impl ThoughtSlayerApp {
                         self.push_threat_alert(now,
                             format!("\u{1F916} [{}] SOAR kill skipped (not elevated): {} pid {}",
                                 a.playbook, a.process, a.target_pid),
+                            AlertTag::Warn);
+                    } else if {
+                        // At the moment of acting: pids are reused, and a signal
+                        // can name one whose program ended long before (a hash
+                        // verdict lands seconds after the connection closed).
+                        // The same checks as the Action Center's End process.
+                        let (now_name, _) = self.resolver.resolve_fresh(a.target_pid);
+                        a.target_pid <= 4 || a.target_pid == std::process::id()
+                            || crate::core::process_resolver::is_placeholder_name(&a.process)
+                            || !now_name.eq_ignore_ascii_case(&a.process)
+                            || is_protected_process(&now_name)
+                    } {
+                        self.push_threat_alert(now,
+                            format!("\u{1F916} [{}] SOAR kill skipped: pid {} is no longer {} (it ended, or Windows gave the number to another program)",
+                                a.playbook, a.target_pid, a.process),
                             AlertTag::Warn);
                     } else {
                         let ok = kill_process(a.target_pid);
@@ -4564,12 +6746,15 @@ impl ThoughtSlayerApp {
             .as_secs_f64();
         let new_state = !self.playbook.is_armed();
         self.playbook.set_armed(new_state);
-        let msg = if new_state {
+        let mut msg = if new_state {
             format!("SOAR ARMED \u{2014} {}/{} playbook(s) enabled (dry-run until you edit playbooks.json)",
                 self.playbook.enabled_count(), self.playbook.playbook_count())
         } else {
             "SOAR DISARMED \u{2014} no automated responses will fire".to_string()
         };
+        if let Some(why) = self.playbook.save_blocked() {
+            msg.push_str(&format!(" (this session only, not saved: {why})"));
+        }
         self.push_threat_alert(now, msg, AlertTag::Info);
     }
 
@@ -4591,7 +6776,7 @@ impl ThoughtSlayerApp {
                 }
                 TableAction::MarkUnknown(ip) => {
                     self.tracker.mark_unknown(&ip);
-                    self.reclassify_ip(&ip, Classification::Unknown);
+                    self.rejudge_ip(&ip);
                     self.alerts.push(format!("Marked {} as UNKNOWN", ip), AlertTag::Info);
                 }
                 TableAction::CopyIP(ip) => {
@@ -4623,18 +6808,17 @@ impl ThoughtSlayerApp {
                 }
                 TableAction::Explain(id) => self.explain(id),
                 TableAction::ShowOnMap(process) => {
-                    // Stay in MONITOR with the map docked below, unless it's already full-window.
+                    // The map is its own view (board D).
                     self.set_map_focus(Some(process));
-                    if self.view != MainView::Map {
-                        self.view = MainView::Monitor;
-                        self.bottom_tab = BottomTab::Map;
-                    }
+                    self.view = MainView::Map;
                 }
                 TableAction::CaseFile(process) => {
                     let _ = self.write_case_file(&process, "Saved from the MONITOR".to_string());
                 }
                 TableAction::Freeze(pid, name, path) => {
-                    self.run_action(Action::Freeze { pid, name, path, minutes: DEFAULT_FREEZE_MINUTES });
+                    // A remote-control tool stays frozen until you thaw it.
+                    let minutes = if self.remote_pids.get(&pid).map_or(false, |r| r.tool.is_some()) { 0 } else { DEFAULT_FREEZE_MINUTES };
+                    self.run_action(Action::Freeze { pid, name, path, minutes });
                     if let Some((note, ok)) = self.action_view.note.clone() {
                         self.alerts.push(note, if ok { AlertTag::Info } else { AlertTag::Warn });
                     }
@@ -4686,14 +6870,63 @@ impl ThoughtSlayerApp {
                 // the alert is raised when netsh actually finishes (drain_firewall)
                 // — only if the rule really exists.
                 TableAction::BlockIP(ip) => {
-                    // A manual block always goes to netsh (idempotent add), so it
-                    // also repairs a rule that was deleted outside the app.
+                    // A manual block is always (re)made, so it also repairs a
+                    // rule that was deleted outside the app; it stays, so no
+                    // earlier 1-hour promise may remove it.
+                    self.forget_ip_lift(&ip);
                     if !self.fw_worker.submit(FwOp::Block, &ip, FwOrigin::Manual) {
                         self.alerts.push(format!("Block {}: already in progress", ip), AlertTag::Info);
                     }
                 }
                 TableAction::UnblockIP(ip) => {
-                    self.fw_worker.submit(FwOp::Unblock, &ip, FwOrigin::Manual);
+                    // Through the action path: recorded in HISTORY with its
+                    // undo, and any 1-hour lift promised for the block goes.
+                    self.run_action(Action::UnblockIp(ip));
+                    if let Some((note, false)) = self.action_view.note.clone() {
+                        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+                        self.push_toast(note, theme::SEV_MEDIUM, now);
+                    }
+                }
+                TableAction::ToggleTrust(name) => {
+                    let a = if self.tracker.program_trust(&name).is_some() { Action::UntrustProgram(name) } else { Action::TrustProgram(name) };
+                    self.run_action(a);
+                    if let Some((note, ok)) = self.action_view.note.clone() {
+                        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+                        self.push_toast(note, if ok { theme::COLOR_FRIEND } else { theme::SEV_MEDIUM }, now);
+                    }
+                }
+                TableAction::AskBlock(ip) => {
+                    self.block_confirm = Some(BlockConfirm { target: BlockTarget::Address(ip), auto_lift: true });
+                }
+                TableAction::AskBlockProgram(name) => {
+                    // Every distinct file running under that name (the group is
+                    // keyed by name; blocking only the first left the rest talking).
+                    let mut paths: Vec<String> = Vec::new();
+                    for r in self.records.iter().filter(|r| r.process_name.eq_ignore_ascii_case(&name) && r.pid > 4 && !r.process_path.is_empty()) {
+                        if !paths.iter().any(|p| p.eq_ignore_ascii_case(&r.process_path)) { paths.push(r.process_path.clone()); }
+                    }
+                    let path = if paths.is_empty() { String::new() } else { paths.remove(0) };
+                    let more = paths;
+                    if path.is_empty() {
+                        self.alerts.push(format!("Block {}: its file isn't known, so there is nothing to block", name), AlertTag::Warn);
+                    } else {
+                        // A whole program is wide: the hour-long block is the safe default.
+                        self.block_confirm = Some(BlockConfirm { target: BlockTarget::Program { name, path, more }, auto_lift: true });
+                    }
+                }
+                TableAction::FindInLog(text) => {
+                    self.view = MainView::Monitor;
+                    self.bottom_tab = BottomTab::Log;
+                    self.dock_open = true;
+                    self.log_search = text;
+                }
+                TableAction::OpenFile(path) => {
+                    let (msg, ok) = show_in_explorer(&path);
+                    if !ok { self.alerts.push(msg, AlertTag::Warn); }
+                }
+                TableAction::NeedsAdmin(what) => {
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+                    self.push_toast(format!("{} needs Administrator \u{2014} restart as admin to use it.", what), theme::SEV_MEDIUM, now);
                 }
                 TableAction::KickAndBlock(key) => {
                     let target = self.records.iter()
@@ -4705,6 +6938,7 @@ impl ThoughtSlayerApp {
                         // live connection dies immediately; the netsh rule follows
                         // on the worker.
                         let (kick_ok, kick_msg) = self.firewall.kick_connection(&la, lp, &ra, rp);
+                        self.forget_ip_lift(&ra);
                         if !self.queue_block(&ra, None, FwOrigin::KickAndBlock { kick_ok, kick_msg: kick_msg.clone() }) {
                             let tag = if kick_ok { AlertTag::Info } else { AlertTag::Warn };
                             self.alerts.push(format!("Kick+Block {}: Kick: {} | Block: already blocked / in progress", ra, kick_msg), tag);
@@ -4751,11 +6985,11 @@ impl ThoughtSlayerApp {
             ui.vertical_centered(|ui| {
                 ui.add_space(24.0);
                 ui.label(egui::RichText::new("NO CORRELATED INCIDENTS")
-                    .monospace().size(12.0).color(theme::COLOR_TEXT_DIM));
+                    .monospace().size(theme::FS_MD).color(theme::COLOR_TEXT_DIM));
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(
                     "Detections from the same process \u{2014} or the same process tree \u{2014} within\n5 minutes group here into ranked MITRE ATT&CK kill-chains.")
-                    .monospace().size(9.0).color(theme::COLOR_TEXT_DIM));
+                    .monospace().size(theme::FS_XS).color(theme::COLOR_TEXT_DIM));
             });
             return;
         }
@@ -4763,13 +6997,13 @@ impl ThoughtSlayerApp {
         let ms = views.iter().filter(|v| v.multistage).count();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(format!("{} incident(s)", views.len()))
-                .monospace().size(10.0).color(theme::P_PHOSPHOR));
+                .monospace().size(theme::FS_SM).color(theme::P_PHOSPHOR));
             if ms > 0 {
                 ui.label(egui::RichText::new(format!("\u{2014}  {} multi-stage", ms))
-                    .monospace().size(10.0).color(egui::Color32::from_rgb(255, 90, 90)));
+                    .monospace().size(theme::FS_SM).color(egui::Color32::from_rgb(255, 90, 90)));
             }
             ui.label(egui::RichText::new("(ranked by severity)")
-                .monospace().size(9.0).color(theme::COLOR_TEXT_DIM));
+                .monospace().size(theme::FS_XS).color(theme::COLOR_TEXT_DIM));
         });
         ui.separator();
 
@@ -4789,7 +7023,7 @@ impl ThoughtSlayerApp {
                     let header = format!("[{}] {}  \u{2014}  score {}  \u{2014}  {}",
                         v.sev, v.process, v.score, v.techniques);
                     let inc_resp = egui::CollapsingHeader::new(
-                        egui::RichText::new(header).monospace().size(11.0).color(sev_col))
+                        egui::RichText::new(header).monospace().size(theme::FS_MD).color(sev_col))
                         .id_source(format!("incident_{}", v.id))
                         .default_open(v.sev == "CRITICAL")
                         .show(ui, |ui| {
@@ -4817,11 +7051,11 @@ impl ThoughtSlayerApp {
                             }
                             if !v.pids.is_empty() {
                                 ui.label(egui::RichText::new(format!("PID(s): {}", v.pids))
-                                    .monospace().size(9.0).color(theme::COLOR_TEXT_DIM));
+                                    .monospace().size(theme::FS_XS).color(theme::COLOR_TEXT_DIM));
                             }
                             if !v.remotes.is_empty() {
                                 ui.label(egui::RichText::new(format!("remotes: {}", v.remotes))
-                                    .monospace().size(9.0).color(theme::COLOR_TEXT_DIM));
+                                    .monospace().size(theme::FS_XS).color(theme::COLOR_TEXT_DIM));
                             }
                             ui.add_space(3.0);
                             for s in &v.steps {
@@ -4831,7 +7065,7 @@ impl ThoughtSlayerApp {
                                     format!("{}  [{}] {}", fmt_hms(s.ts), s.technique, s.detail)
                                 };
                                 let g = s.guide.and_then(field_guide::get);
-                                let step = ui.add(egui::Label::new(egui::RichText::new(line).monospace().size(9.5)
+                                let step = ui.add(egui::Label::new(egui::RichText::new(line).monospace().size(theme::FS_XS)
                                     .color(theme::COLOR_TEXT)).sense(if g.is_some() { egui::Sense::click() } else { egui::Sense::hover() }));
                                 if let Some(g) = g {
                                     let step = step.on_hover_text(format!("{} \u{2014} {}\n{}\nShould I worry? {}\n\n\u{1F4D6} Click to open it in the Field Guide",
@@ -4865,6 +7099,7 @@ impl ThoughtSlayerApp {
                 rec.rx_bytes += rx;
             }
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+            self.beacons.observe(key, tx, now);
             if let Some(f) = self.exfil.observe(key, tx, rx, now) {
                 self.raise_exfil(f, now);
             }
@@ -4920,7 +7155,23 @@ impl ThoughtSlayerApp {
 
         for ev in events {
             match ev {
-                EtwEvent::FlowBytes { key, pid, tx_delta, rx_delta } => {
+                EtwEvent::FlowBytes { key, pid, tx_delta, rx_delta, tx_at, rx_at } => {
+                    // Traffic shape: who spoke first (often before the poller has a
+                    // row). Followed only for connections seen opening: a row first
+                    // seen after the start, or no row yet once the first polls are done.
+                    let fresh = match self.record_map.get(&key).and_then(|&i| self.records.get(i)) {
+                        Some(r) => r.first_seen > self.session_start + crate::core::shape::FRESH_AFTER_SECS,
+                        None => now > self.session_start + crate::core::shape::FRESH_AFTER_SECS,
+                    };
+                    let server_first = self.shape.observe(&key, tx_at, rx_at, fresh, now);
+                    // "Data out" counts what leaves this PC (not loopback).
+                    // A UDP flow is keyed without its remote: it counts unless
+                    // its own end is loopback (QUIC, VPNs and DNS were all left out).
+                    let is_loop = |s: &str| crate::utils::net::normalize_ip(s).parse::<std::net::IpAddr>().map_or(false, |a| a.is_loopback());
+                    let off_pc = if key.remote_addr.is_empty() { !is_loop(&key.local_addr) } else { !is_loop(&key.remote_addr) };
+                    if off_pc {
+                        self.bytes_out_total = self.bytes_out_total.saturating_add(tx_delta as u64);
+                    }
                     // P1: a remote-control tool's traffic, all its processes together.
                     // Loopback is the tool talking to itself (service ↔ window),
                     // counted on both sides — it would only blur the balance.
@@ -4941,6 +7192,9 @@ impl ThoughtSlayerApp {
                         if let Some(rec) = self.records.get_mut(idx) {
                             rec.tx_bytes += tx_delta;
                             rec.rx_bytes += rx_delta;
+                            // A check-in on a clock appeared (or stopped), or the
+                            // server spoke first on a web port: re-weigh.
+                            if self.beacons.observe(&key, tx_delta, now) | server_first { self.assess_record(idx, now); }
                             if let Some(f) = self.exfil.observe(&key, tx_delta, rx_delta, now) {
                                 self.raise_exfil(f, now);
                             }
@@ -4961,18 +7215,22 @@ impl ThoughtSlayerApp {
                         // Wildcard binds: 0.0.0.0 for v4, "::" for v6 — and a
                         // dual-stack "::" socket also carries IPv4 traffic.
                         let wild: &[&str] = if key.local_addr.contains(':') { &["::"] } else { &["0.0.0.0", "::"] };
+                        let mut at = None;
                         for w in wild {
                             let wildcard = ConnectionKey {
                                 local_addr: (*w).to_string(), remote_addr: String::new(), remote_port: 0,
                                 ..key.clone()
                             };
-                            if let Some(&idx) = self.record_map.get(&wildcard) {
-                                if let Some(rec) = self.records.get_mut(idx) {
-                                    rec.tx_bytes += tx_delta;
-                                    rec.rx_bytes += rx_delta;
-                                }
-                                break;
-                            }
+                            at = self.record_map.get(&wildcard).copied();
+                            if at.is_some() { break; }
+                        }
+                        // The event's process can differ from the one the table
+                        // lists for the socket (an inherited handle). When only
+                        // one program holds the port, the bytes are its row's.
+                        let at = at.or_else(|| sole_udp_holder(&self.records, &key, wild));
+                        if let Some(rec) = at.and_then(|i| self.records.get_mut(i)) {
+                            rec.tx_bytes += tx_delta;
+                            rec.rx_bytes += rx_delta;
                         }
                         continue;
                     }
@@ -5067,6 +7325,7 @@ impl ThoughtSlayerApp {
                 // on yet — the poller already tracks connection lifecycle
                 // for everything it does see.
                 EtwEvent::Connect { .. } | EtwEvent::Disconnect { .. } => {}
+                EtwEvent::GhostConnect { pid, tid, remote, port, image, verdict } => self.raise_ghost(pid, tid, remote, port, image, verdict, now),
             }
         }
     }
@@ -5076,8 +7335,15 @@ impl ThoughtSlayerApp {
     /// within the cool-down only feed the signal bus (correlation, playbooks).
     fn process_dns_provenance(&mut self) {
         let _span = crate::utils::perf::span("process_dns_provenance"); // TS_PERF=1 only
-        if self.dns_prov.pending_len() == 0 { return; }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+        if let Some(rx) = &self.dns_seed {
+            match rx.try_recv() {
+                Ok(ips) => { self.dns_prov.seed_cache(&ips, now); self.dns_seed = None; }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.dns_seed = None,
+                Err(_) => {}
+            }
+        }
+        if self.dns_prov.pending_len() == 0 { return; }
         let resolver = &self.resolver;
         let findings = self.dns_prov.drain_due(
             now,
@@ -5219,11 +7485,19 @@ impl ThoughtSlayerApp {
     /// run on non-FOE verdicts), so clearing it falls back to the pipeline.
     fn reevaluate_policy(&mut self, process: &str) {
         let want = process.to_lowercase();
+        if self.tracker.process_policy.is_none() { return; }
+        for i in 0..self.records.len() { self.refresh_empty_chain(i); }
         let Some(eng) = self.tracker.process_policy.as_ref() else { return };
+        // The program itself, and the programs it started (held to its policy, I-2).
+        let depth = crate::core::process_policy::INHERIT_DEPTH;
         let checks: Vec<(usize, bool)> = self.records.iter().enumerate()
-            .filter(|(_, r)| r.process_name.to_lowercase() == want && r.key.protocol != "UDP"
+            .filter(|(_, r)| (r.process_name.to_lowercase() == want
+                    || r.spawn_chain.iter().take(depth).any(|a| a.to_lowercase() == want))
+                && r.key.protocol != "UDP"
                 && !r.key.remote_addr.is_empty() && !crate::utils::net::is_local_ip(&r.key.remote_addr))
-            .map(|(i, r)| (i, eng.check(&r.process_name, &r.key.remote_addr, r.key.remote_port).is_some()))
+            .map(|(i, r)| (i, eng.check(&r.process_name, &r.key.remote_addr, r.key.remote_port).is_some()
+                || (self.tracker.manual_mark(&r.key.remote_addr).is_none()
+                    && eng.check_inherited(&r.process_name, &r.spawn_chain, &r.key.remote_addr, r.key.remote_port).is_some())))
             .collect();
         let mut changed = false;
         for (i, viol) in checks {
@@ -5239,7 +7513,7 @@ impl ThoughtSlayerApp {
                     (r.key.remote_addr.clone(), r.process_name.clone(), r.key.remote_port)
                 };
                 let host = self.host_behind(&ip);
-                let cr = self.tracker.classify_ext_host(&ip, &name, port, host.as_deref());
+                let cr = self.tracker.classify_ext_host_asn(&ip, &name, port, host.as_deref(), &|a| self.geo.asn_number(a));
                 let r = &mut self.records[i];
                 r.policy_violation = false;
                 // A LOLBin verdict decided after its lookup settled stays decided.
@@ -5252,8 +7526,10 @@ impl ThoughtSlayerApp {
     }
 
     /// "Allow this destination for this app" (connection context menu).
-    /// Returns (anything changed, a new policy was created).
-    fn zt_allow(&mut self, process: &str, ip: &str, port: u16) -> (bool, bool) {
+    /// Returns (anything changed, a new policy was created, the address was
+    /// added, the port that was added) — the last two so an undo can take
+    /// back exactly what this added.
+    fn zt_allow(&mut self, process: &str, ip: &str, port: u16) -> (bool, bool, bool, Option<u16>) {
         // Only constrain ports if the policy already does: an empty port list
         // means "any port", and adding one would silently restrict every other
         // allowed destination to that port.
@@ -5262,6 +7538,7 @@ impl ThoughtSlayerApp {
             .filter(|p| !p.allowed_ports.is_empty())
             .map(|_| port);
         let created = self.tracker.process_policy.as_ref().map_or(true, |e| e.get(process).is_none());
+        let (cidr_new, port_new) = self.policy_engine().would_add(process, ip, port_opt);
         let changed = self.policy_engine().allow(process, Some(ip), port_opt);
         let msg = if !changed {
             format!("Zero-Trust: {} already allowed for {}", ip, process)
@@ -5273,14 +7550,14 @@ impl ThoughtSlayerApp {
         };
         self.alerts.push(msg, AlertTag::Policy);
         self.reevaluate_policy(process);
-        (changed, created)
+        (changed, created, cidr_new, port_opt.filter(|_| port_new))
     }
 
     fn show_policy_tab(&mut self, ui: &mut egui::Ui) {
         use crate::core::process_policy::{LearnScope, PolicyMode};
         use crate::ui::grid::{self, DataGrid, GridColumn};
 
-        enum PolAct { Learn(String, LearnScope), Mode(String, PolicyMode), Clear(String), Remove(String) }
+        enum PolAct { Learn(String, LearnScope), Mode(String, PolicyMode), Clear(String), Remove(String), Children(String, bool) }
         let mut act: Option<PolAct> = None;
 
         let policies = self.policy_engine().list();
@@ -5310,17 +7587,29 @@ impl ThoughtSlayerApp {
             ui.label(egui::RichText::new(format!("{} polic(ies) \u{2022} {} enforcing", policies.len(), enforcing))
                 .monospace().size(theme::FS_SM).color(theme::P_PHOSPHOR));
             ui.label(egui::RichText::new(
-                "per-app egress allowlists \u{2014} learn in MONITOR, then ENFORCE (default-deny, per-app firewall rule + kick). Right-click rows.")
+                "per-app egress allowlists \u{2014} learn in MONITOR, then ENFORCE (default-deny, per-app block + kick). Right-click rows.")
                 .monospace().size(theme::FS_XS).color(theme::COLOR_TEXT_DIM));
         });
         if !self.is_elevated {
             ui.label(egui::RichText::new("\u{26A0} not elevated \u{2014} ENFORCE can flag violations but cannot kick or firewall them")
                 .monospace().size(theme::FS_XS).color(egui::Color32::from_rgb(255, 190, 80)));
         }
+        // Policies on Windows' own and shell processes hold only that process.
+        let own_only: Vec<&str> = policies.iter().map(|(n, _)| n.as_str())
+            .filter(|n| !crate::core::process_policy::passes_to_children(n)).collect();
+        if !own_only.is_empty() {
+            ui.label(egui::RichText::new(format!(
+                "{} \u{2014} {} only: programs {} starts are never held to {}, because nearly everything on this PC starts there",
+                list_words(&own_only.iter().map(|s| s.to_string()).collect::<Vec<_>>(), 3),
+                if own_only.len() == 1 { "this policy holds that process" } else { "these policies hold those processes" },
+                if own_only.len() == 1 { "it" } else { "they" },
+                if own_only.len() == 1 { "it" } else { "them" }))
+                .monospace().size(theme::FS_XS).color(theme::COLOR_TEXT_DIM));
+        }
         ui.add_space(2.0);
 
         let avail_h = ui.available_height();
-        let top_h = if policies.is_empty() { 44.0 } else { (avail_h * 0.52).clamp(80.0, avail_h - 90.0).max(60.0) };
+        let top_h = if policies.is_empty() { 44.0 } else { (avail_h * 0.52).clamp(80.0, (avail_h - 90.0).max(80.0)) };
         let w = ui.available_width();
         let fs = theme::FS_SM + 0.5;
         let dim = egui::Color32::from_rgb(140, 138, 128);
@@ -5383,8 +7672,12 @@ impl ThoughtSlayerApp {
                         if enforce { "(empty \u{2014} ALL external egress denied)".to_string() } else { "(empty \u{2014} any destination)".to_string() }
                     } else { pol.allowed_cidrs.iter().take(24).cloned().collect::<Vec<_>>().join("\n") };
                     let more = pol.allowed_cidrs.len().saturating_sub(24);
-                    let resp = row.resp.clone().on_hover_text(format!("{}\nallowed nets:\n{}{}",
-                        shown, tip_nets, if more > 0 { format!("\n\u{2026} +{} more", more) } else { String::new() }));
+                    let passes = crate::core::process_policy::passes_to_children(name);
+                    let kids = if !passes { "programs it starts: never held to this policy (nearly everything starts there)" }
+                               else if pol.children_free { "programs it starts: free (not held to this policy)" }
+                               else { "programs it starts: held to this policy" };
+                    let resp = row.resp.clone().on_hover_text(format!("{}\nallowed nets:\n{}{}\n{}",
+                        shown, tip_nets, if more > 0 { format!("\n\u{2026} +{} more", more) } else { String::new() }, kids));
                     resp.context_menu(|ui| {
                         ui.label(egui::RichText::new(&shown).monospace().size(theme::FS_SM).color(theme::COLOR_GOLD_BRIGHT));
                         ui.separator();
@@ -5395,6 +7688,17 @@ impl ThoughtSlayerApp {
                             if ui.button("Switch to MONITOR").clicked() { act = Some(PolAct::Mode(name.clone(), PolicyMode::Monitor)); ui.close_menu(); }
                         } else if ui.button("\u{1F6E1} Switch to ENFORCE\u{2026}").clicked() {
                             act = Some(PolAct::Mode(name.clone(), PolicyMode::Enforce)); ui.close_menu();
+                        }
+                        ui.separator();
+                        // Programs it starts (powershell, curl, an updater) are held to
+                        // this policy unless freed here; the same item holds them again.
+                        if !passes {
+                            ui.label(egui::RichText::new("Programs it starts are never held to this policy")
+                                .monospace().size(theme::FS_XS).color(theme::COLOR_TEXT_DIM));
+                        } else if pol.children_free {
+                            if ui.button("Hold programs it starts to this policy").clicked() { act = Some(PolAct::Children(name.clone(), false)); ui.close_menu(); }
+                        } else if ui.button("Let programs it starts go free").clicked() {
+                            act = Some(PolAct::Children(name.clone(), true)); ui.close_menu();
                         }
                         ui.separator();
                         if ui.button("Clear allowlist").clicked() { act = Some(PolAct::Clear(name.clone())); ui.close_menu(); }
@@ -5476,6 +7780,13 @@ impl ThoughtSlayerApp {
                 self.alerts.push(format!("Zero-Trust: allowlist cleared for {}", name), AlertTag::Policy);
                 self.reevaluate_policy(&name);
             }
+            Some(PolAct::Children(name, free)) => {
+                if self.policy_engine().set_children_free(&name, free) {
+                    self.alerts.push(format!("Zero-Trust: programs {} starts are {}", name,
+                        if free { "free (no longer held to its policy)" } else { "held to its policy again" }), AlertTag::Policy);
+                    self.reevaluate_policy(&name);
+                }
+            }
             Some(PolAct::Remove(name)) => {
                 self.policy_engine().remove(&name);
                 self.alerts.push(format!("Zero-Trust: policy removed for {}", name), AlertTag::Policy);
@@ -5518,7 +7829,7 @@ impl ThoughtSlayerApp {
                 .show(ctx, |ui| {
                     ui.set_max_width(460.0);
                     ui.label(egui::RichText::new(format!("\u{1F6E1} ENFORCE Zero-Trust for {}?", name))
-                        .monospace().size(12.5).color(egui::Color32::from_rgb(120, 220, 150)).strong());
+                        .monospace().size(theme::FS_LG).color(egui::Color32::from_rgb(120, 220, 150)).strong());
                     ui.add_space(6.0);
                     let allow = if nets == 0 && ports == 0 {
                         "Its allowlist is EMPTY \u{2014} ALL external egress from this app will be denied.".to_string()
@@ -5571,7 +7882,7 @@ impl ThoughtSlayerApp {
                 .show(ctx, |ui| {
                     ui.set_min_width(320.0);
                     ui.label(egui::RichText::new("\u{26A0} REMOVE ALL THOUGHTSLAYER FIREWALL RULES?")
-                        .monospace().size(12.5).color(egui::Color32::from_rgb(230, 90, 80)).strong());
+                        .monospace().size(theme::FS_LG).color(egui::Color32::from_rgb(230, 90, 80)).strong());
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new(format!(
                         "Deletes all {} ThoughtSlayer_* rule(s) \u{2014} manual, SOAR, tripwire and Zero-Trust blocks. Other firewall rules are untouched.", n))
@@ -5588,6 +7899,8 @@ impl ThoughtSlayerApp {
             if go {
                 self.fw_clear_all_confirm = false;
                 self.fw_worker.submit_clear_all(FwOrigin::RuleViewer);
+                // Every rule goes: so do the promises to lift some of them later.
+                if !self.timed_lifts.is_empty() { self.timed_lifts.clear(); self.save_timed_lifts(); }
             } else if cancel {
                 self.fw_clear_all_confirm = false;
             }
@@ -5609,12 +7922,12 @@ impl ThoughtSlayerApp {
             ui.vertical_centered(|ui| {
                 ui.add_space(24.0);
                 ui.label(egui::RichText::new("NO DEVICES SEEN YET")
-                    .monospace().size(12.0).color(theme::COLOR_TEXT_DIM));
+                    .monospace().size(theme::FS_MD).color(theme::COLOR_TEXT_DIM));
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(
                     "Devices are discovered passively from the OS ARP/NDP neighbor table\n\
                      (polled every ~45s) — only hosts this machine has recently talked to appear.")
-                    .monospace().size(9.0).color(theme::COLOR_TEXT_DIM));
+                    .monospace().size(theme::FS_XS).color(theme::COLOR_TEXT_DIM));
             });
             return;
         }
@@ -5717,8 +8030,15 @@ impl ThoughtSlayerApp {
                 theme::COLOR_FOE, hit.ts,
             );
             if auto_block && self.is_elevated {
-                // netsh runs on the FirewallWorker; the alert follows on completion.
-                self.queue_block(&hit.source_ip, None, FwOrigin::Tripwire);
+                if self.is_net_infra(&hit.source_ip) {
+                    self.push_threat_alert(hit.ts,
+                        format!("\u{1F6AB} AUTO-BLOCK (tripwire) held back: {} is this network's router or DNS server \u{2014} blocking it would cut this PC off. Block it from ACTIONS \u{2192} TOOLS if you mean to.", hit.source_ip),
+                        AlertTag::Warn);
+                } else {
+                    // netsh runs on the FirewallWorker; the alert follows on
+                    // completion, and so does the block's one-hour lift.
+                    self.queue_block(&hit.source_ip, None, FwOrigin::Tripwire);
+                }
             }
         }
     }
@@ -5782,8 +8102,13 @@ impl ThoughtSlayerApp {
                     continue;
                 }
                 self.total_seen += 1;
-                // A PID no service snapshot covered yet → one refresh (rate-limited).
+                // A PID no service snapshot covered yet → one refresh (rate-limited);
+                // a socket of a process hosting several services → whose it is.
                 self.services.observe(sc.pid, now);
+                self.services.observe_socket((sc.pid, sc.key.protocol == "UDP", sc.key.local_port));
+                // The snapshot and name cache may be up to 8 s old: check this
+                // pid is still the process they describe before trusting them.
+                self.resolver.check_live(sc.pid);
 
                 // ── UDP endpoints: connectionless, no remote peer ──────────
                 // There is nothing to geolocate or classify by IP, so skip all
@@ -5824,7 +8149,7 @@ impl ThoughtSlayerApp {
                         .or_insert((sc.first_seen, sc.first_seen));
                     if sc.first_seen < e.0 { e.0 = sc.first_seen; }
                     if sc.last_seen  > e.1 { e.1 = sc.last_seen;  }
-                    self.conn_log.add(&sc.key, sc.pid, &sc.state, &proc_name, Classification::Unknown);
+                    self.conn_log.add(&sc.key, sc.pid, &sc.state, &proc_name, &record.process_path, Classification::Unknown);
                     let idx = match self.record_map.get(&sc.key) {
                         Some(&old) if old < self.records.len() => { self.records[old] = record; old }
                         _ => { self.records.push(record); self.records.len() - 1 }
@@ -5976,8 +8301,8 @@ impl ThoughtSlayerApp {
                 // the LOLBin rule tell Microsoft's services from customer
                 // content on Microsoft's cloud.
                 let host = self.host_behind(&sc.key.remote_addr);
-                let mut cr = self.tracker.classify_ext_host(
-                    &sc.key.remote_addr, &proc_name, sc.key.remote_port, host.as_deref());
+                let mut cr = self.tracker.classify_ext_host_asn(
+                    &sc.key.remote_addr, &proc_name, sc.key.remote_port, host.as_deref(), &|a| self.geo.asn_number(a));
                 if cr.reason.starts_with(LOLBIN_PENDING_PREFIX) && self.lolbin_pending.len() < 128 {
                     self.lolbin_pending.push(LolbinPending {
                         key: sc.key.clone(), pid: sc.pid, name: proc_name.clone(), first_seen: sc.first_seen,
@@ -6003,13 +8328,25 @@ impl ThoughtSlayerApp {
                         cr = integrity_cr;
                     }
                 }
+                // Zero-Trust down the process tree (BATCH4 I-2).
+                let mut inherited_from: Option<String> = None;
+                if cr.classification != Classification::Foe {
+                    if let Some((icr, anc)) = self.inherited_policy(&proc_name, &spawn_chain, &sc.key.remote_addr, sc.key.remote_port) {
+                        cr = icr;
+                        inherited_from = Some(anc);
+                    }
+                }
+                let inherited_violation = inherited_from.is_some();
+                // Told once per (policied ancestor, program, address): a parent
+                // that starts a new child for each try is still one alert (N1/R5).
+                let told_key = inherited_from.as_deref().map(|a| told_key(a, &proc_name, &sc.key.remote_addr));
 
                 // Trusted *by name* (the trusted-programs list) holds only while
                 // the binary is the program that was trusted (C3): a copied name
                 // must not inherit it. Waits for the signature verdict.
                 if cr.classification == Classification::Friend && cr.reason == FRIEND_PROCESS_REASON {
                     let verified = !sig_pending && !proc_path.is_empty()
-                        && self.identity.trust_ok(&proc_path, proc_signed, &proc_signer);
+                        && self.program_trust_ok(&proc_name, &proc_path, proc_signed, &proc_signer);
                     if !verified {
                         cr = crate::core::models::ClassifyResult::with_reason(Classification::Unknown,
                             if sig_pending { FRIEND_PROCESS_PENDING } else { FRIEND_PROCESS_MISMATCH });
@@ -6022,12 +8359,7 @@ impl ThoughtSlayerApp {
                     && self.tracker.manual_mark(&sc.key.remote_addr) == Some(Classification::Friend)
                 {
                     if let Some((src, at)) = self.tracker.contest(&sc.key.remote_addr) {
-                        let when = at.map(|t| {
-                            use chrono::TimeZone;
-                            chrono::Local.timestamp_opt(t as i64, 0).single()
-                                .map(|d| format!(" on {}", d.format("%Y-%m-%d"))).unwrap_or_default()
-                        }).unwrap_or_default();
-                        cr.reason = format!("{}you marked it FRIEND{}; it is on {}", CONTESTED_PREFIX, when, src);
+                        cr.reason = contested_reason(&src, at);
                     }
                 }
 
@@ -6082,7 +8414,11 @@ impl ThoughtSlayerApp {
                     }
                     // What's new about this destination, read BEFORE the UEBA
                     // profile adopts it — the exfil detector judges this flow later.
-                    let novelty = self.behavior.novelty(&proc_name, &geo.asn, &geo.country_code, now);
+                    // Nobody at the keyboard or mouse for ten minutes: only then can
+                    // an unusual hour count against a program (behavior::off_hours).
+                    // Unknown = attended (no alarm on a guess).
+                    let unattended = crate::core::intent::idle_secs().map_or(false, |s| s >= crate::core::away::AWAY_AFTER_SECS);
+                    let novelty = self.behavior.novelty(&proc_name, &geo.asn, &geo.country_code, now, unattended);
                     habit = match novelty {
                         Some(n) if n.new_destination => Habit::NewNetwork,
                         Some(_) => Habit::KnownNetwork,
@@ -6099,8 +8435,31 @@ impl ThoughtSlayerApp {
                             format!("{} reached a network it has never used: {}", proc_name, where_), now);
                     }
                     let novelty = novelty.unwrap_or_default();
+                    // PC-wide: which programs use this network, on how many days.
+                    let asn = crate::core::prevalence::as_number(&geo.asn);
+                    if let Some(asn) = asn {
+                        self.prevalence.observe(asn, &proc_name, now);
+                        // Its publisher's networks (C4 learning): only signed,
+                        // long-known identities teach it.
+                        if !sc.inbound {
+                            if let Some((true, signer)) = self.resolver.cached_signing(&proc_path) {
+                                if !signer.trim().is_empty() && self.identity.standing_info(&proc_path, true, &signer, now).1 {
+                                    self.prevalence.observe_publisher(&signer, asn, now);
+                                }
+                            }
+                        }
+                    }
+                    // Nobody at the keyboard: noted for the summary when input returns.
+                    if self.away.is_quiet() && !sc.inbound {
+                        let browser = crate::core::webservice::BROWSERS.contains(&proc_name.to_ascii_lowercase().as_str());
+                        let new_to_pc = asn.and_then(|a| self.prevalence.spread(a, sc.first_seen))
+                            == Some(crate::core::prevalence::Spread::New);
+                        let org: String = geo.asn.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
+                        let net = if org.is_empty() { sc.key.remote_addr.clone() } else { org };
+                        self.away.note(&proc_name, &proc_path, &net, habit == Habit::NewNetwork && !browser, new_to_pc);
+                    }
                     // UEBA: new ASN / new country / off-hours for a trained process.
-                    if let Some(rep) = self.behavior.observe(&proc_name, &geo.asn, &geo.country_code, now) {
+                    if let Some(rep) = self.behavior.observe(&proc_name, &geo.asn, &geo.country_code, now, unattended) {
                         let (score, why) = if on_its_own_unsigned && novelty.new_destination {
                             (rep.score.saturating_add(10).min(100), " \u{2014} unsigned, and it acted on its own (nobody was using it)")
                         } else {
@@ -6129,7 +8488,7 @@ impl ThoughtSlayerApp {
                         });
                         // Exfil inversion: follow this connection's ETW byte counts
                         // (there are none to follow without ETW).
-                        if self.etw.is_available() {
+                        if self.etw.bytes_on() {
                             let dest = match (geo.asn.trim(), geo.country_code.trim()) {
                                 ("", "") => String::new(),
                                 (a, "") => a.to_string(),
@@ -6190,22 +8549,28 @@ impl ThoughtSlayerApp {
                     }
                 }
 
-                // Activity signal
-                let level = match cr.classification {
-                    Classification::Foe => 0.9,
-                    Classification::Unknown => 0.5,
-                    Classification::Friend => 0.2,
-                };
-                self.signal.push_activity(level);
 
                 // Classify the nature of this foe verdict up-front so it can drive
                 // both alert tagging and the stored record fields.
                 let intel_hit        = cr.is_intel_hit;
                 let policy_violation = cr.reason.starts_with("policy");
                 let should_auto_block = cr.policy_action == "block";
+                // Held to an ancestor's policy (I-2): the connection is cut and
+                // logged, but no lasting rule is made for this program — a
+                // per-program rule would block it everywhere, long after the
+                // parent it was meant for (Protect: reversible, never wider).
+                let inherited_kick = should_auto_block && inherited_violation;
+                // With no lasting rule a child that retries reconnects again and
+                // again (N1, Calm): only the first per `told_key` is told.
+                let inherited_repeat = told_key.as_ref().map_or(false, |k| self.inherited_told.told(k));
+                if inherited_repeat && !inherited_kick {
+                    if let Some((id, text)) = told_key.as_ref().and_then(|k| self.inherited_told.again(k, None, now)) {
+                        self.alerts.set_message(id, text);
+                    }
+                }
 
                 // Alert for foes — sound + toast + alert panel entry
-                if cr.classification == Classification::Foe {
+                if cr.classification == Classification::Foe && !inherited_repeat {
                     let msg = if cr.reason.is_empty() {
                         format!("{} \u{2192} {}:{}", proc_name, sc.key.remote_addr, sc.key.remote_port)
                     } else {
@@ -6214,11 +8579,18 @@ impl ThoughtSlayerApp {
                     // Policy-rule violations get their own tag/colour so they read
                     // distinctly from blocklist/heuristic foes in the alert panel.
                     let tag = if policy_violation { AlertTag::Policy } else { AlertTag::Foe };
-                    self.push_threat_alert(now, msg.clone(), tag);
+                    // An inherited cut says it all in its own one alert and toast (below).
+                    if !inherited_kick {
+                        self.push_threat_alert(now, msg.clone(), tag);
+                        if let Some(k) = &told_key {
+                            let id = self.alerts.last_id();
+                            self.inherited_told.first(k.clone(), id, msg.clone(), false, now);
+                        }
+                    }
                     // CRT klaxon
                     sound::play_foe_alert();
                     // In-app toast
-                    self.push_toast(format!("\u{26A0} FOE: {}", msg), theme::COLOR_FOE, now);
+                    if !inherited_kick { self.push_toast(format!("\u{26A0} FOE: {}", msg), theme::COLOR_FOE, now); }
                     // Update tray tooltip with foe count
                     #[cfg(target_os = "windows")]
                     self.update_tray_tooltip();
@@ -6252,7 +8624,9 @@ impl ThoughtSlayerApp {
                     geo,
                     first_seen:          sc.first_seen,
                     last_seen:           sc.last_seen,
-                    blocked:             should_auto_block,
+                    // Set when a rule really exists (below, and when the
+                    // firewall worker reports the block went in) — never on a hope.
+                    blocked:             false,
                     honeypot_suspect:    cr.honeypot_score >= 60,
                     intel_hit,
                     policy_violation,
@@ -6291,7 +8665,7 @@ impl ThoughtSlayerApp {
 
                 // Log entry
                 self.conn_log.add(
-                    &sc.key, sc.pid, &sc.state, &record.process_name, cr.classification);
+                    &sc.key, sc.pid, &sc.state, &record.process_name, &record.process_path, cr.classification);
 
                 // Binary still being verified in the background (signature and/or
                 // IOC hash): remember this connection so the verdict can upgrade it
@@ -6336,6 +8710,12 @@ impl ThoughtSlayerApp {
                     self.check_removable(&path, proc_signed, sc.pid, &proc_name, &sc.key.remote_addr.clone(), sc.key.remote_port, now);
                 }
 
+                // ContainTree (I-3): a held process going somewhere new is cut.
+                if !sc.inbound && !self.contained.is_empty() {
+                    let k = sc.key.clone();
+                    self.enforce_containment(&k, sc.pid, &proc_name);
+                }
+
                 // Auto-block when a process policy sets action = "block" — either a
                 // Monitor-mode block rule or a Zero-Trust Enforce-mode egress denial.
                 // Kick the in-flight connection AND add a firewall rule so future
@@ -6348,7 +8728,7 @@ impl ThoughtSlayerApp {
                     // run here, twice per matching connection, freezing the UI
                     // during a burst. A peer already blocked this session skips
                     // netsh entirely instead of stacking duplicate rules.
-                    let (_kick_ok, kick_msg) = self.firewall.kick_connection(
+                    let (kick_ok, kick_msg) = self.firewall.kick_connection(
                         &sc.key.local_addr, sc.key.local_port,
                         &sc.key.remote_addr, sc.key.remote_port);
                     let ip = sc.key.remote_addr.clone();
@@ -6356,27 +8736,55 @@ impl ThoughtSlayerApp {
                     // Per-app egress: the rule is scoped to THIS executable, so the
                     // same address stays reachable for every other program.
                     let program = self.records.get(idx).map(|r| r.process_path.clone()).unwrap_or_default();
-                    if program.is_empty() {
-                        // Without the binary's path a per-app rule is impossible, and a
-                        // machine-wide rule would overblock — kick only, and say so.
-                        self.push_threat_alert(
-                            now,
-                            format!("\u{1F6AB} {}: {} ({}) \u{2014} Kick: {} | Block: skipped \u{2014} process path unknown, per-app rule impossible",
-                                label, ip, proc_name, kick_msg),
-                            AlertTag::Foe,
-                        );
-                    } else if !self.queue_block(&ip, Some(&program), FwOrigin::Policy { zero_trust: zt, kick_msg: kick_msg.clone() }) {
-                        self.push_threat_alert(
-                            now,
-                            format!("\u{1F6AB} {}: {} ({}) \u{2014} Kick: {} | Block: already blocked / in progress", label, ip, proc_name, kick_msg),
-                            AlertTag::Foe,
+                    if inherited_kick {
+                        // Held to the program that started it: cut, logged, no rule.
+                        // Told once per `told_key`; later tries are cut quietly
+                        // and counted on that one alert.
+                        if inherited_repeat {
+                            if let Some((id, text)) = told_key.as_ref().and_then(|k| self.inherited_told.again(k, Some(kick_ok), now)) {
+                                self.alerts.set_message(id, text);
+                            }
+                        } else {
+                            let (line, toast) = inherited_cut_words(zt, &ip, &proc_name, kick_ok, &kick_msg,
+                                cr.reason.trim_start_matches("policy: "));
+                            self.push_threat_alert(now, line.clone(), AlertTag::Policy);
+                            let id = self.alerts.last_id();
+                            if let Some(k) = &told_key { self.inherited_told.first(k.clone(), id, line, true, now); }
+                            self.push_toast(toast, theme::COLOR_FOE, now);
+                        }
+                    } else {
+                        // What the toast may say: a rule that exists, one that was
+                        // only asked for, or none. (It said BLOCKED in all three,
+                        // and the row carried its B mark even when netsh failed.)
+                        let rule_key = format!("{}|{}", ip, program.to_lowercase());
+                        let has_rule = |s: &Self| !program.is_empty() && (s.fw_blocked.contains_key(&rule_key) || s.fw_blocked.contains_key(&ip));
+                        let word = if program.is_empty() {
+                            // Without the binary's path a per-app rule is impossible, and a
+                            // machine-wide rule would overblock — kick only, and say so.
+                            self.push_threat_alert(
+                                now,
+                                format!("\u{1F6AB} {}: {} ({}) \u{2014} Kick: {} | Block: skipped \u{2014} process path unknown, per-app rule impossible",
+                                    label, ip, proc_name, kick_msg),
+                                AlertTag::Foe,
+                            );
+                            "cut once \u{2014} no block (the program's file is unknown)"
+                        } else if !self.queue_block(&ip, Some(&program), FwOrigin::Policy { zero_trust: zt, kick_msg: kick_msg.clone() }) {
+                            self.push_threat_alert(
+                                now,
+                                format!("\u{1F6AB} {}: {} ({}) \u{2014} Kick: {} | Block: already blocked / in progress", label, ip, proc_name, kick_msg),
+                                AlertTag::Foe,
+                            );
+                            if has_rule(self) { "already blocked" } else { "block in progress" }
+                        } else {
+                            "block requested \u{2014} result in ALERTS"
+                        };
+                        let blocked_now = has_rule(self);
+                        if let Some(r) = self.records.get_mut(idx) { r.blocked = blocked_now; }
+                        self.push_toast(
+                            format!("\u{1F6AB} {}: {} \u{2014} {}", if zt { "ZERO-TRUST" } else { "AUTO-BLOCK" }, sc.key.remote_addr, word),
+                            theme::COLOR_FOE, now,
                         );
                     }
-                    self.push_toast(
-                        format!("\u{1F6AB} {}: {}",
-                            if zt { "ZT-BLOCKED" } else { "AUTO-BLOCKED" }, sc.key.remote_addr),
-                        theme::COLOR_FOE, now,
-                    );
                 }
             }
 
@@ -6384,6 +8792,8 @@ impl ThoughtSlayerApp {
             for key in &diff.closed {
                 self.conn_log.close_entry(key);
                 self.exfil.end(key, now);
+                self.beacons.end(key);
+                self.shape.end(key, now);
                 if let Some(&idx) = self.record_map.get(key) {
                     if idx < self.records.len() {
                         // Mark as closed and stamp the close time, so prune_closed's
@@ -6391,6 +8801,8 @@ impl ThoughtSlayerApp {
                         // change*, so long-lived connections vanished instantly).
                         self.records[idx].state = "CLOSED".to_string();
                         self.records[idx].last_seen = now;
+                        // TIMELINE's bar runs to when it last talked.
+                        if let Some(e) = self.proc_timeline.get_mut(&self.records[idx].process_name) { e.1 = e.1.max(now); }
                     }
                 }
                 // Don't remove from records/map — keep visible until next cleanup
@@ -6427,53 +8839,189 @@ impl ThoughtSlayerApp {
         let mut dismiss_all = false;
         let mut menu_action: Option<TableAction> = None;
         let mut filter_proc: Option<String> = None;
-        let toasts: Vec<(u64, String, egui::Color32, f32, Option<String>, Option<String>)> =
+        // Ranked: what needs you first, then newest. Never more than three on
+        // screen; the rest wait behind a count.
+        let mut undo_now: Option<(u64, u64)> = None;
+        let mut look_now: Option<(Option<String>, Option<String>)> = None;
+        let born: std::collections::HashMap<u64, f64> = self.toasts.iter().map(|t| (t.id, t.created_at)).collect();
+        // Programs an incident toast's "Freeze it" can act on (named, running, not Windows').
+        // Every running process under each name (pid, name, file, the address it talks to).
+        let mut freezable: std::collections::HashMap<String, Vec<(u32, String, String, String)>> = std::collections::HashMap::new();
+        for r in self.records.iter()
+            .filter(|r| r.pid > 4 && !r.process_path.is_empty() && !is_protected_process(&r.process_name)
+                && !crate::core::process_resolver::is_placeholder_name(&r.process_name)) {
+            freezable.entry(r.process_name.to_lowercase()).or_default()
+                .push((r.pid, r.process_name.clone(), r.process_path.clone(), r.key.remote_addr.clone()));
+        }
+        let undo_toasts: std::collections::HashMap<u64, (String, u64)> = self.toasts.iter()
+            .filter_map(|t| Some((t.id, (t.title.clone()?, t.undo?)))).collect();
+        let mut toasts: Vec<(u64, String, egui::Color32, f32, f32, bool, Option<String>, Option<String>)> =
             self.toasts.iter()
-            .map(|t| (t.id, t.message.clone(), t.color, t.alpha(now), t.ip.clone(), t.proc_name.clone()))
+            .map(|t| (t.id, t.message.clone(), t.color, t.alpha(now), t.left(now), t.hot(), t.ip.clone(), t.proc_name.clone()))
             .collect();
-        let total = toasts.len();
-        for (i, (id, msg, color, a, ip, proc)) in toasts.iter().enumerate().rev() {
-            let offset_y = -12.0 - (total - 1 - i) as f32 * 34.0;
+        toasts.sort_by(|a, b| b.5.cmp(&a.5).then(b.0.cmp(&a.0)));
+        // An Undo toast lives ten seconds: it never waits behind three alarms
+        // that stay until answered (it would expire unseen).
+        if let Some(i) = toasts.iter().position(|t| undo_toasts.contains_key(&t.0)) {
+            if i > 2 { let t = toasts.remove(i); toasts.insert(2, t); }
+        }
+        let waiting = toasts.len().saturating_sub(3);
+        toasts.truncate(3);
+        let w = 380.0_f32;
+        let mut y = -40.0_f32;
+        if waiting > 0 {
+            egui::Area::new(egui::Id::new("toast_more")).anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, y))
+                .order(egui::Order::Tooltip).show(ctx, |ui| {
+                    if ui.add(egui::Label::new(egui::RichText::new(format!("+{} more \u{00B7} dismiss all", waiting))
+                        .font(theme::mono(theme::FS_XS)).color(theme::COLOR_TEXT_DIM)).sense(egui::Sense::click())).clicked() {
+                        dismiss_all = true;
+                    }
+                });
+            y -= 22.0;
+        }
+        let mut animating = false;
+        for (id, msg, _, a, left, hot, ip, proc) in toasts.iter().rev() {
             let area = egui::Area::new(egui::Id::new(("toast", *id)))
-                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, offset_y))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, y))
                 .order(egui::Order::Tooltip);
-            area.show(ctx, |ui| {
-                let fill = egui::Color32::from_rgba_unmultiplied(18, 18, 14, (230.0 * a) as u8);
-                let stroke = egui::Stroke::new(1.0_f32,
-                    egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), (220.0 * a) as u8));
-                egui::Frame::default().fill(fill).stroke(stroke)
-                    .rounding(egui::Rounding::same(4.0))
-                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
-                    .show(ui, |ui| {
-                        let txt: String = msg.chars().take(72).collect();
-                        let resp = ui.label(egui::RichText::new(txt).monospace().size(9.5)
-                            .color(egui::Color32::from_rgba_unmultiplied(
-                                color.r(), color.g(), color.b(), (255.0 * a) as u8)));
-                        if resp.clicked() { dismiss = Some(*id); }
-                        // Right-click actions — act on the IP / process the toast
-                        // was raised for (both parsed out of the message at push time).
-                        resp.context_menu(|ui| {
-                            if let Some(ip) = ip {
-                                ui.label(egui::RichText::new(ip).monospace().size(9.0)
-                                    .color(theme::COLOR_GOLD_BRIGHT));
-                                ui.separator();
-                                if ui.button("\u{2714} Mark Friend").clicked() { menu_action = Some(TableAction::MarkFriend(ip.clone())); ui.close_menu(); }
-                                if ui.button("\u{2716} Mark Foe").clicked()    { menu_action = Some(TableAction::MarkFoe(ip.clone()));    ui.close_menu(); }
-                                if ui.button("\u{1F6AB} Block IP").clicked()   { menu_action = Some(TableAction::BlockIP(ip.clone()));    ui.close_menu(); }
-                                if ui.button("\u{1F4CB} Copy IP").clicked()    { menu_action = Some(TableAction::CopyIP(ip.clone()));     ui.close_menu(); }
+            if let Some((title, record)) = undo_toasts.get(id) {
+                let resp = area.show(ctx, |ui| {
+                    ui.set_width(w);
+                    let frame = theme::panel_frame().inner_margin(egui::Margin { left: 16.0, right: 16.0, top: 14.0, bottom: 15.0 })
+                        .fill(theme::COLOR_PANEL.gamma_multiply(*a))
+                        .stroke(egui::Stroke::new(1.0_f32, theme::COLOR_HAIR_2.gamma_multiply(*a)))
+                        .shadow(egui::epaint::Shadow { offset: egui::vec2(0.0, 18.0), blur: 50.0, spread: 0.0,
+                            color: egui::Color32::from_black_alpha((180.0 * a) as u8) });
+                    let inner = frame.show(ui, |ui| {
+                        ui.set_width(w - 32.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            let (gr, _) = ui.allocate_exact_size(egui::vec2(12.0, 18.0), egui::Sense::hover());
+                            theme::paint_mark(ui.painter(), gr.center(), 11.0, theme::Mark::Frozen, theme::COLOR_FROZEN.gamma_multiply(*a));
+                            let bw = 70.0;
+                            ui.vertical(|ui| {
+                                ui.set_width(w - 32.0 - 24.0 - bw - 12.0);
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.label(egui::RichText::new(title.as_str()).font(theme::strong(theme::FS_MD)).color(theme::COLOR_TEXT.gamma_multiply(*a)));
+                                ui.add(egui::Label::new(egui::RichText::new(msg.as_str()).font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_2.gamma_multiply(*a))).wrap());
+                            });
+                            if theme::button(ui, theme::Btn::Secondary, "Undo", true, true).on_hover_text("Reverse it now (it is in History either way)").clicked() {
+                                undo_now = Some((*id, *record));
                             }
-                            if let Some(p) = proc {
-                                if ui.button(format!("\u{1F50E} Filter: {}", p)).clicked() {
-                                    filter_proc = Some(p.clone()); ui.close_menu();
-                                }
-                            }
-                            ui.separator();
-                            if ui.button("Dismiss").clicked()     { dismiss = Some(*id); ui.close_menu(); }
-                            if ui.button("Dismiss all").clicked() { dismiss_all = true; ui.close_menu(); }
                         });
                     });
+                    let r = inner.response.rect;
+                    let bar = egui::Rect::from_min_max(egui::pos2(r.left() + 1.0, r.bottom() - 4.0), egui::pos2(r.right() - 1.0, r.bottom() - 1.0));
+                    theme::paint_evidence_bar(ui.painter(), bar, *left, theme::COLOR_GOLD_BRIGHT.gamma_multiply(*a));
+                });
+                y -= resp.response.rect.height() + 10.0;
+                animating = true;
+                continue;
+            }
+            let resp = area.show(ctx, |ui| {
+                ui.set_width(w);
+                // Board F: news that needs you is an incident card with its
+                // choices; calm news is one quiet line that says when it fades.
+                let frame = theme::panel_frame()
+                    .inner_margin(if *hot { egui::Margin::symmetric(16.0, 14.0) } else { egui::Margin::symmetric(16.0, 12.0) })
+                    .fill(theme::COLOR_PANEL.gamma_multiply(*a * if *hot { 1.0 } else { 0.92 }))
+                    .stroke(egui::Stroke::new(1.0_f32, if *hot { theme::SEV_HIGH.gamma_multiply(0.6 * a) } else { theme::COLOR_HAIR_2.gamma_multiply(*a) }))
+                    .shadow(egui::epaint::Shadow { offset: egui::vec2(0.0, 18.0), blur: 50.0, spread: 0.0,
+                        color: egui::Color32::from_black_alpha((170.0 * a) as u8) });
+                let inner = frame.show(ui, |ui| {
+                    ui.set_width(w - 34.0);
+                    if *hot {
+                        let (head, rest) = event_head(msg);
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            theme::pill(ui, theme::Mark::Foe, Some("high"));
+                            ui.label(theme::lbl(if head.is_empty() { "detection" } else { head.as_str() }));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let t = born.get(id).map(|t| fmt_hms(*t).chars().take(5).collect::<String>()).unwrap_or_default();
+                                ui.label(egui::RichText::new(t).font(theme::mono(theme::FS_XS)).color(theme::COLOR_TEXT_DIM));
+                            });
+                        });
+                        let (title, sub) = match rest.split_once(". ") {
+                            Some((t, s)) => (format!("{}.", t.trim_end_matches('.')), s.to_string()),
+                            None => (rest.clone(), String::new()),
+                        };
+                        let r = ui.add(egui::Label::new(egui::RichText::new(&title).font(theme::strong(13.5)).color(theme::COLOR_TEXT.gamma_multiply(*a)))
+                            .wrap().sense(egui::Sense::click()));
+                        if !sub.is_empty() {
+                            ui.add(egui::Label::new(egui::RichText::new(&sub).font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_2.gamma_multiply(*a))).wrap());
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if theme::button(ui, theme::Btn::Primary, "Look now", true, true).clicked() {
+                                look_now = Some((ip.clone(), proc.clone()));
+                                dismiss = Some(*id);
+                            }
+                            let cands = proc.as_ref().and_then(|p| freezable.get(&p.to_lowercase()));
+                            let target = cands.and_then(|c| freeze_target(c, ip.as_deref()));
+                            let fz = theme::button(ui, theme::Btn::Secondary, "Freeze it", true, target.is_some());
+                            match &target {
+                                Some((pid, name, path)) => if fz.on_hover_text("Pause it and cut it off the network. Undoable; it thaws by itself.").clicked() {
+                                    menu_action = Some(TableAction::Freeze(*pid, name.clone(), path.clone()));
+                                    dismiss = Some(*id);
+                                },
+                                None if cands.is_some() => { fz.on_hover_text("Several running programs share that name \u{2014} Look now, and freeze the right one from there."); }
+                                None => { fz.on_hover_text("No running program to freeze for this one."); }
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if theme::button(ui, theme::Btn::Quiet, "Later", true, true).on_hover_text("Put this away; it stays in Alerts and the Action Center.").clicked() {
+                                    dismiss = Some(*id);
+                                }
+                            });
+                        });
+                        r
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            let (gr, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), egui::Sense::hover());
+                            theme::paint_mark(ui.painter(), gr.center(), 9.0, theme::Mark::Unknown, theme::COLOR_TEXT_2.gamma_multiply(*a));
+                            let fades = format!("fades {} s", (*left * 6.0).ceil().max(1.0) as u32);
+                            let fw = ui.painter().layout_no_wrap(fades.clone(), theme::mono(theme::FS_XS), theme::COLOR_TEXT_DIM).size().x;
+                            let tw = w - 34.0 - 22.0 - fw - 12.0;
+                            let r = ui.allocate_ui_with_layout(egui::vec2(tw, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.set_width(tw);
+                                ui.add(egui::Label::new(egui::RichText::new(msg.as_str()).font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_2.gamma_multiply(*a)))
+                                    .wrap().sense(egui::Sense::click()))
+                            }).inner;
+                            ui.label(egui::RichText::new(fades).font(theme::mono(theme::FS_XS)).color(theme::COLOR_TEXT_DIM.gamma_multiply(*a)));
+                            r
+                        }).inner
+                    }
+                });
+                let label = inner.inner;
+                if label.clicked() { dismiss = Some(*id); }
+                // Right-click: act on the address / program the toast is about.
+                label.context_menu(|ui| {
+                    ui.set_width(260.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if let Some(ip) = ip {
+                        theme::menu_title(ui, ip);
+                        if theme::menu_item(ui, "\u{25CF}", "Mark friend", "", false, true).clicked() { menu_action = Some(TableAction::MarkFriend(ip.clone())); ui.close_menu(); }
+                        if theme::menu_item(ui, "\u{25C6}", "Mark foe", "", true, true).clicked() { menu_action = Some(TableAction::MarkFoe(ip.clone())); ui.close_menu(); }
+                        if theme::menu_item(ui, "\u{2298}", "Block address\u{2026}", "", true, true).clicked() { menu_action = Some(TableAction::AskBlock(ip.clone())); ui.close_menu(); }
+                        if theme::menu_item(ui, "\u{29C9}", "Copy address", "", false, true).clicked() { menu_action = Some(TableAction::CopyIP(ip.clone())); ui.close_menu(); }
+                        theme::menu_sep(ui);
+                    }
+                    if let Some(p) = proc {
+                        if theme::menu_item(ui, "\u{2261}", &format!("Show {} in the Monitor", p), "", false, true).clicked() {
+                            filter_proc = Some(p.clone()); ui.close_menu();
+                        }
+                        theme::menu_sep(ui);
+                    }
+                    if theme::menu_item(ui, "\u{00D7}", "Dismiss", "", false, true).clicked() { dismiss = Some(*id); ui.close_menu(); }
+                    if theme::menu_item(ui, "\u{00D7}", "Dismiss all", "", false, true).clicked() { dismiss_all = true; ui.close_menu(); }
+                });
             });
+            y -= resp.response.rect.height() + 10.0;
+            if !*hot { animating = true; }
         }
+        if animating { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
         if dismiss_all {
             self.toasts.clear();
         } else if let Some(id) = dismiss {
@@ -6481,6 +9029,17 @@ impl ThoughtSlayerApp {
         }
         if let Some(a) = menu_action { self.table.pending_actions.push(a); }
         if let Some(p) = filter_proc { self.table.search = p; }
+        if let Some((toast, record)) = undo_now {
+            self.toasts.retain(|t| t.id != toast);
+            self.undo_action(record);
+        }
+        // "Look now": the conversation in the inspector, or the Action Center.
+        if let Some((ip, proc_)) = look_now {
+            match ip {
+                Some(ip) => self.open_inspect(ip, proc_.unwrap_or_default(), None),
+                None => self.view = MainView::Actions,
+            }
+        }
     }
 
     fn poll_blocklist_update(&mut self) {
@@ -6548,17 +9107,27 @@ impl ThoughtSlayerApp {
             maximized: bool,
         }
 
-        let state = WindowState {
-            x: pos.0,
-            y: pos.1,
-            width: rect.width(),
-            height: rect.height(),
-            maximized,
-        };
+        // Maximized: keep the position and size it had before (saving the
+        // screen-sized rect lost them, so "restore" after a restart stayed
+        // screen-sized). Started maximized: they are in the file already.
+        let path = self.data_dir.join("window_state.json");
+        let here = (pos.0, pos.1, rect.width(), rect.height());
+        if !maximized {
+            self.window_normal = Some(here);
+        } else if self.window_normal.is_none() {
+            self.window_normal = std::fs::read_to_string(&path).ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| {
+                    let f = |k: &str| v.get(k).and_then(|x| x.as_f64()).map(|x| x as f32);
+                    Some((f("x")?, f("y")?, f("width")?, f("height")?))
+                })
+                .or(Some(here));
+        }
+        let (x, y, width, height) = if maximized { self.window_normal.unwrap_or(here) } else { here };
+        let state = WindowState { x, y, width, height, maximized };
 
         // Only when it moved or resized (this runs every 5 s), and off the UI
         // thread: the crash-safe write's flush to disk cost 8–47 ms a time.
-        let path = self.data_dir.join("window_state.json");
         if let Ok(json) = serde_json::to_string_pretty(&state) {
             if json != self.window_state_saved {
                 crate::utils::fsx::write_atomic_later(&path, json.clone().into_bytes());
@@ -6570,58 +9139,153 @@ impl ThoughtSlayerApp {
     /// Process activity timeline: one horizontal bar per process, spanning from
     /// its first-seen to last-seen this session, scaled across the session window.
     /// Reconstructed against `proc_timeline` (process -> (first_seen, last_seen)).
+    /// TIMELINE: when each program was first and last seen, on one time axis,
+    /// with what it is doing now. Click a row to see it in the table.
     fn show_timeline_tab(&mut self, ui: &mut egui::Ui) {
         if self.proc_timeline.is_empty() {
             ui.vertical_centered(|ui| {
-                ui.add_space(24.0);
-                ui.label(egui::RichText::new("NO PROCESS ACTIVITY YET")
-                    .monospace().size(12.0).color(theme::COLOR_TEXT_DIM));
+                ui.add_space(30.0);
+                ui.label(egui::RichText::new("NO PROGRAM ACTIVITY YET").font(theme::display(36.0)).color(theme::COLOR_TEXT_2));
+                ui.label(egui::RichText::new("Each program appears here the first time it talks, and its bar grows while it keeps talking.")
+                    .font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_DIM));
             });
             return;
         }
-        // Session window bounds.
-        let mut t_min = f64::INFINITY;
-        let mut t_max = 0.0_f64;
-        for (_, (f, l)) in self.proc_timeline.iter() {
-            if *f < t_min { t_min = *f; }
-            if *l > t_max { t_max = *l; }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+        // Live picture per program: connections now and the worst verdict.
+        let mut live: HashMap<String, (usize, theme::Mark)> = HashMap::new();
+        let rank = |m: theme::Mark| match m { theme::Mark::Foe => 4, theme::Mark::Unknown => 3, theme::Mark::Friend => 1, _ => 2 };
+        // Programs with a connection open now: seen now, however old it is.
+        let mut open_now: std::collections::HashSet<&str> = Default::default();
+        for r in &self.records {
+            if r.process_name.is_empty() { continue; }
+            if r.state != "CLOSED" { open_now.insert(r.process_name.as_str()); }
+            let m = theme::classification_mark(r.classification, r.evidence.routine);
+            let e = live.entry(r.process_name.clone()).or_insert((0, m));
+            e.0 += 1;
+            if rank(m) > rank(e.1) { e.1 = m; }
         }
-        if !t_min.is_finite() || t_max <= t_min { t_max = t_min + 1.0; }
-        let span = (t_max - t_min).max(1.0);
 
+        // Header: what this is, the window and the order.
+        let windows: [(&str, f64); 3] = [("Session", self.session_start), ("24 h", now - 86_400.0), ("All", 0.0)];
+        let (wname, since) = windows[self.timeline_window.min(2) as usize];
         let mut rows: Vec<(String, f64, f64)> = self.proc_timeline.iter()
-            .map(|(k, (f, l))| (k.clone(), *f, *l)).collect();
-        rows.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
+            .map(|(k, (f, l))| (k.clone(), *f, if open_now.contains(k.as_str()) { now } else { *l }))
+            .filter(|(_, _, l)| *l >= since)
+            .collect();
+        match self.timeline_sort {
+            1 => rows.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal)),
+            2 => rows.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase())),
+            _ => rows.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)),
+        }
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(format!("{} process(es)", rows.len()))
-                .monospace().size(10.0).color(theme::P_PHOSPHOR));
-            ui.label(egui::RichText::new("(first-seen \u{2192} last-seen this session)")
-                .monospace().size(9.0).color(theme::COLOR_TEXT_DIM));
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.label(theme::lbl("timeline"));
+            ui.label(egui::RichText::new(format!("{} program{} \u{00B7} first seen \u{2192} last seen", rows.len(), if rows.len() == 1 { "" } else { "s" }))
+                .font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_2));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(i) = theme::segmented(ui, "tl_sort", self.timeline_sort as usize, &["First seen", "Most recent", "Name"]) {
+                    self.timeline_sort = i as u8;
+                }
+                ui.label(theme::lbl("order"));
+                ui.add_space(8.0);
+                if let Some(i) = theme::segmented(ui, "tl_window", self.timeline_window as usize, &["Session", "24 h", "All"]) {
+                    self.timeline_window = i as u8;
+                }
+                ui.label(theme::lbl("show"));
+            });
         });
-        ui.separator();
+        ui.add_space(6.0);
+        if rows.is_empty() {
+            ui.label(egui::RichText::new(format!("Nothing was seen in this window ({}). Try All.", wname))
+                .font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_DIM));
+            return;
+        }
 
+        // The axis: from the earliest first-seen in view to now.
+        // (Session / 24 h start at the window; a program seen before it runs in from the edge.)
+        let t_min = rows.iter().map(|r| r.1).fold(f64::INFINITY, f64::min).max(since).min(now - 60.0);
+        let t_max = now;
+        let span = (t_max - t_min).max(1.0);
+        let name_w = 240.0_f32;
+        let right_w = 150.0_f32;
+        let full = ui.available_rect_before_wrap();
+        let axis_x = (full.left() + name_w)..=(full.right() - right_w - 12.0);
+        let x_of = |t: f64| *axis_x.start() + (axis_x.end() - axis_x.start()) * ((t - t_min) / span) as f32;
+        {
+            let (ar, _) = ui.allocate_exact_size(egui::vec2(full.width(), 22.0), egui::Sense::hover());
+            let p = ui.painter();
+            p.hline(axis_x.clone(), ar.bottom() - 0.5, egui::Stroke::new(1.0_f32, theme::COLOR_HAIR_2));
+            // A tick every "nice" step, labelled as a clock time or a date.
+            let steps = [60.0, 300.0, 900.0, 1800.0, 3600.0, 3.0 * 3600.0, 6.0 * 3600.0, 12.0 * 3600.0, 86_400.0, 7.0 * 86_400.0];
+            let target = span / 8.0;
+            let step = steps.iter().copied().find(|s| *s >= target).unwrap_or(30.0 * 86_400.0);
+            let mut t = (t_min / step).ceil() * step;
+            while t <= t_max {
+                let x = x_of(t);
+                p.vline(x, (ar.bottom() - 5.0)..=ar.bottom(), egui::Stroke::new(1.0_f32, theme::COLOR_HAIR_2));
+                // Keep clear of "now" at the end.
+                if *axis_x.end() - x > 56.0 {
+                    use chrono::TimeZone;
+                    let label = chrono::Local.timestamp_opt(t as i64, 0).single()
+                        .map(|d| d.format(if step >= 86_400.0 { "%b %d" } else { "%H:%M" }).to_string()).unwrap_or_default();
+                    p.text(egui::pos2(x, ar.bottom() - 8.0), egui::Align2::CENTER_BOTTOM, label, theme::mono(theme::FS_XS - 1.0), theme::COLOR_TEXT_DIM);
+                }
+                t += step;
+            }
+            p.text(egui::pos2(*axis_x.end(), ar.bottom() - 8.0), egui::Align2::RIGHT_BOTTOM, "now", theme::strong(theme::FS_XS - 1.0), theme::COLOR_GOLD_BRIGHT);
+        }
+
+        let mut go: Option<String> = None;
         egui::ScrollArea::vertical()
             .id_source("timeline_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let top = ui.cursor().top();
                 for (name, first, last) in &rows {
-                    ui.horizontal(|ui| {
-                        let short: String = name.chars().take(20).collect();
-                        ui.label(egui::RichText::new(format!("{:<20}", short))
-                            .monospace().size(9.5).color(theme::COLOR_TEXT));
-                        let (rect, _) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width().max(60.0), 10.0), egui::Sense::hover());
-                        ui.painter().rect_filled(rect, 2.0, DASH_TRACK);
-                        let x0 = rect.left() + rect.width() * ((first - t_min) / span) as f32;
-                        let x1 = rect.left() + rect.width() * ((last - t_min) / span) as f32;
-                        let bar = egui::Rect::from_min_max(
-                            egui::pos2(x0, rect.top()), egui::pos2((x1).max(x0 + 2.0), rect.bottom()));
-                        ui.painter().rect_filled(bar, 2.0, theme::COLOR_GOLD_BRIGHT);
-                    });
-                    ui.add_space(2.0);
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(full.width(), 30.0), egui::Sense::click());
+                    let p = ui.painter();
+                    if resp.hovered() { p.rect_filled(rect, 0.0, theme::COLOR_PANEL_2); }
+                    p.hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0_f32, theme::COLOR_RULE));
+                    let cy = rect.center().y;
+                    let lv = live.get(name).copied();
+                    // Mark + name.
+                    match lv {
+                        Some((_, m)) => theme::paint_mark(p, egui::pos2(rect.left() + 12.0, cy), 8.0, m, m.ink()),
+                        None => { p.hline(rect.left() + 8.0..=rect.left() + 16.0, cy, egui::Stroke::new(1.5_f32, theme::COLOR_TEXT_DIM)); }
+                    }
+                    let mut job = egui::text::LayoutJob::single_section(name.clone(), egui::TextFormat {
+                        font_id: if lv.is_some() { theme::strong(theme::FS_MD) } else { theme::mono(theme::FS_MD) },
+                        color: if lv.is_some() { theme::COLOR_TEXT } else { theme::COLOR_TEXT_2 }, ..Default::default() });
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(name_w - 40.0);
+                    let g = p.layout_job(job);
+                    p.galley(egui::pos2(rect.left() + 26.0, cy - g.size().y / 2.0), g, theme::COLOR_TEXT);
+                    // The track (ticked) and the bar from first to last seen.
+                    let track = egui::Rect::from_x_y_ranges(axis_x.clone(), (cy - 3.0)..=(cy + 3.0));
+                    theme::paint_evidence_bar(p, track, 0.0, theme::COLOR_GOLD_BRIGHT);
+                    let x0 = x_of(first.max(t_min)).max(track.left());
+                    let x1 = x_of(*last).max(x0 + 3.0);
+                    let col = match lv { Some((_, m)) => m.ink(), None => theme::P_PHOSPHOR.gamma_multiply(0.55) };
+                    p.rect_filled(egui::Rect::from_min_max(egui::pos2(x0, cy - 3.0), egui::pos2(x1, cy + 3.0)), 1.0, col.gamma_multiply(0.75));
+                    p.rect_filled(egui::Rect::from_min_max(egui::pos2(x1 - 2.0, cy - 6.0), egui::pos2(x1, cy + 6.0)), 0.0, col);
+                    // Right: live now, or how long ago.
+                    let (txt, c) = match lv {
+                        Some((n, _)) => (format!("live \u{00B7} {} conn{}", n, if n == 1 { "" } else { "s" }), theme::EVIDENCE_POS),
+                        None => (format!("{} ago", crate::utils::net::format_duration((now - last).max(0.0))), theme::COLOR_TEXT_DIM),
+                    };
+                    p.text(egui::pos2(rect.right() - 6.0, cy), egui::Align2::RIGHT_CENTER, txt, theme::mono(theme::FS_SM), c);
+                    let resp = resp.on_hover_text(format!("{}\nfirst seen {}\nlast seen {}{}\nClick to show it in the table.",
+                        name, fmt_when(*first), fmt_when(*last),
+                        lv.map(|(n, m)| format!("\nnow: {} live connection{} \u{00B7} {}", n, if n == 1 { "" } else { "s" }, m.word().to_lowercase())).unwrap_or_default()))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.clicked() { go = Some(name.clone()); }
                 }
+                // "Now" as a gold rule through every row.
+                let bottom = ui.cursor().top();
+                dashed_vline(ui.painter(), *axis_x.end(), top..=bottom, theme::COLOR_GOLD_BRIGHT.gamma_multiply(0.5));
             });
+        if let Some(n) = go { self.table.search = n; }
     }
 
     fn reload_intel(&mut self) {
@@ -6656,6 +9320,7 @@ impl ThoughtSlayerApp {
 
             for (url, filename) in BLOCKLIST_SOURCES {
                 let dest = blocklist_dir.join(filename);
+                let part = blocklist_dir.join(format!("{}.part", filename));
                 let _ = tx.send(BlocklistMsg::Progress(format!("Downloading {} ...", filename)));
 
                 // Use PowerShell Invoke-WebRequest (available on all modern Windows)
@@ -6670,16 +9335,26 @@ impl ThoughtSlayerApp {
                         &format!(
                             "try {{ (Invoke-WebRequest -Uri '{}' -UseBasicParsing -TimeoutSec 30).Content | Set-Content -Encoding UTF8 '{}' }} catch {{ Write-Error $_.Exception.Message; exit 1 }}",
                             ps_quote(url),
-                            ps_quote(&dest.display().to_string())
+                            ps_quote(&part.display().to_string())
                         ),
                     ])
                     .output();
 
                 match result {
+                    // Downloaded beside the list (".part" is never loaded) and
+                    // moved over it only if it looks like one: an empty or
+                    // error page used to replace a good list and read "saved".
                     Ok(out) if out.status.success() => {
-                        total_files += 1;
-                        let _ = tx.send(BlocklistMsg::Progress(
-                            format!("\u{2714} {} saved", filename)));
+                        let usable = std::fs::read_to_string(&part).map_or(false, |t| feed_looks_usable(&t));
+                        if usable && std::fs::rename(&part, &dest).is_ok() {
+                            total_files += 1;
+                            let _ = tx.send(BlocklistMsg::Progress(
+                                format!("\u{2714} {} saved", filename)));
+                        } else {
+                            let _ = std::fs::remove_file(&part);
+                            let _ = tx.send(BlocklistMsg::Progress(
+                                format!("\u{2716} {}: the download was empty or a web page, not a list \u{2014} the one you had was kept", filename)));
+                        }
                     }
                     Ok(out) => {
                         let err = String::from_utf8_lossy(&out.stderr).to_string();
@@ -6725,10 +9400,11 @@ impl ThoughtSlayerApp {
         let _span = crate::utils::perf::span("action_cases"); // TS_PERF=1 only
         let frozen_key = if self.freezer.is_empty() { (0, 0) } else {
             let minute = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() / 60) as u64;
-            (self.freezer.list().len() + self.freezer.list().iter().filter(|f| f.jailed).count() * 100, minute)
+            (self.freezer.list().len() + self.freezer.list().iter().filter(|f| f.jailed).count() * 100
+                + self.freezer.suspended_count() * 10_000, minute)
         };
         let key: AcKey = (self.records_gen, self.alerts.next_id(), self.alerts.count(), self.signals.total(),
-                          self.correlation.len(), self.lan.len(), self.is_elevated, self.etw.is_available(), frozen_key);
+                          self.correlation.len(), self.lan.len(), self.is_elevated, self.etw.bytes_on() && self.etw.dns_on(), frozen_key);
         if let Some((k, c)) = &self.ac_cache {
             if *k == key { return c.clone(); }
         }
@@ -6746,7 +9422,7 @@ impl ThoughtSlayerApp {
             since: fmt_when(f.since), suspended: f.suspended, jailed: f.jailed,
         }).collect();
         let mut built = ac::build_cases(&self.records, &incidents, &alerts, &devices, &frozen,
-            SystemState { elevated: self.is_elevated, etw: self.etw.is_available() });
+            SystemState { elevated: self.is_elevated, etw: self.etw.dns_on(), etw_bytes: self.etw.bytes_on() });
         // P8: an incident's story leads with where it started.
         for c in built.iter_mut().filter(|c| c.source == ac::CaseSource::Incident) {
             let Some(inc) = incidents.iter().find(|i| c.id == format!("inc|{}", i.id)) else { continue };
@@ -6810,13 +9486,37 @@ impl ThoughtSlayerApp {
                 ("marked FOE".into(), true, Some(UndoOp::RestoreMark { ip, prev }))
             }
             Action::BlockIp(_) | Action::UnblockIp(_) | Action::Kick(_) if !self.is_elevated => (needs_admin, false, None),
+            // The rule is always (re)made: adding one drops any old copy, so a
+            // stale "already blocked" can never leave an address reachable.
+            // An older block gets no undo — undoing would remove it.
             Action::BlockIp(ip) => {
+                // A temporary (automatic) block becomes yours: it can be undone.
+                let had = self.ip_blocked_lasting(&ip);
                 self.fw_worker.submit(FwOp::Block, &ip, FwOrigin::Manual);
-                ("firewall rule requested \u{2014} result in ALERTS".into(), true, Some(UndoOp::Unblock(ip)))
+                // Yours to keep: no earlier 1-hour promise removes it.
+                self.forget_ip_lift(&ip);
+                if had {
+                    ("it was already blocked \u{2014} the rule was made again; nothing to undo".into(), true, None)
+                } else {
+                    ("block requested \u{2014} result in ALERTS".into(), true, Some(UndoOp::Unblock(ip)))
+                }
             }
             Action::UnblockIp(ip) => {
+                // Undo puts back only a block that was there. Until the first
+                // rule listing lands that is unknown: then a public address
+                // gets its undo, a local one (a router, say) never — blocking
+                // it again in one click could cut this PC off its own network.
+                let was_blocked = self.ip_blocked_wide(&ip)
+                    || (!self.blocked_rules_loaded && !crate::utils::net::is_private_ip(&ip) && !crate::utils::net::is_local_ip(&ip));
                 self.fw_worker.submit(FwOp::Unblock, &ip, FwOrigin::Manual);
-                ("removal requested \u{2014} result in ALERTS".into(), true, Some(UndoOp::Block(ip)))
+                self.forget_ip_lift(&ip);
+                if was_blocked {
+                    ("removal requested \u{2014} result in ALERTS".into(), true, Some(UndoOp::Block(ip)))
+                } else if self.blocked_rules_loaded {
+                    ("ThoughtSlayer had no block on it \u{2014} removal requested anyway; nothing to undo".into(), true, None)
+                } else {
+                    ("removal requested \u{2014} result in ALERTS (no undo for a local address)".into(), true, None)
+                }
             }
             Action::Kick(keys) => {
                 let mut cut = 0;
@@ -6827,9 +9527,14 @@ impl ThoughtSlayerApp {
                 (format!("cut {} of {}", cut, keys.len()), cut > 0, None)
             }
             Action::AllowForApp { process, ip, port } => {
-                let (changed, created) = self.zt_allow(&process, &ip, port);
+                let (changed, created, cidr, added_port) = self.zt_allow(&process, &ip, port);
                 if changed {
-                    ("added to the allow-list".into(), true, Some(UndoOp::RemoveAllow { process, ip, remove_policy: created }))
+                    let what = match (cidr, added_port) {
+                        (true, Some(p)) => format!("added to the allow-list, with port {}", p),
+                        (false, Some(p)) => format!("port {} added to the allow-list (the address was already on it)", p),
+                        _ => "added to the allow-list".to_string(),
+                    };
+                    (what, true, Some(UndoOp::RemoveAllow { process, ip, remove_policy: created, cidr, port: added_port }))
                 } else {
                     ("already allowed".into(), true, None)
                 }
@@ -6837,12 +9542,16 @@ impl ThoughtSlayerApp {
             Action::EndProcess { pid, name } => {
                 // Re-check at the moment of acting: the PID must still be that
                 // program (PIDs are reused), never Windows-critical, never us.
-                let (now_name, _) = self.resolver.resolve(pid);
+                let (now_name, _) = self.resolver.resolve_fresh(pid);
                 if pid <= 4 || pid == std::process::id() || is_protected_process(&name) {
                     ("refused \u{2014} protected program".into(), false, None)
+                } else if crate::core::process_resolver::is_placeholder_name(&name) {
+                    ("not done \u{2014} Windows didn't name this program, so it can't be checked".into(), false, None)
                 } else if !now_name.eq_ignore_ascii_case(&name) {
                     ("not done \u{2014} that program is no longer running under this PID".into(), false, None)
                 } else if kill_process(pid) {
+                    // If it was frozen: never resume this PID again (it gets reused).
+                    self.freezer.forget_pid(pid);
                     self.alerts.push(format!("Ended {} (pid {}) from the Action Center", name, pid), AlertTag::Warn);
                     ("ended".into(), true, None)
                 } else {
@@ -6851,13 +9560,17 @@ impl ThoughtSlayerApp {
             }
             Action::Freeze { pid, name, path, minutes } => {
                 let now_unix = now;
-                let (now_name, now_path) = self.resolver.resolve(pid);
+                let (now_name, now_path) = self.resolver.resolve_fresh(pid);
                 if pid <= 4 || pid == std::process::id() || is_protected_process(&name) {
                     ("refused \u{2014} protected program".into(), false, None)
+                } else if crate::core::process_resolver::is_placeholder_name(&name) {
+                    ("not done \u{2014} Windows didn't name this program, so it can't be checked".into(), false, None)
                 } else if !now_name.eq_ignore_ascii_case(&name) {
                     ("not done \u{2014} that program is no longer running under this PID".into(), false, None)
                 } else {
-                    let path = if path.is_empty() { now_path } else { path };
+                    // Jail the file of the PID actually paused, never one
+                    // carried on the case (it can be a relative's).
+                    let path = if now_path.is_empty() { path } else { now_path };
                     let start = ProcessResolver::process_start_unix(pid);
                     match self.freezer.freeze(pid, &name, &path, start, minutes, now_unix) {
                         Ok(()) => {
@@ -6879,6 +9592,45 @@ impl ThoughtSlayerApp {
                     }
                 }
             }
+            Action::TrustProgram(name) => {
+                let found = self.records.iter()
+                    .find(|r| r.process_name.eq_ignore_ascii_case(&name) && r.pid > 4 && !r.process_path.is_empty())
+                    .map(|r| (r.process_name.clone(), r.process_path.clone(), r.signed, r.signer.clone(), r.sig_pending));
+                match found {
+                    None => ("not done \u{2014} it isn't running, so its file and signer can't be read".into(), false, None),
+                    Some((_, _, _, _, true)) => ("not yet \u{2014} its signature is still being checked; try again in a moment".into(), false, None),
+                    Some((pname, path, signed, signer, false)) => {
+                        let who = if signed && !signer.trim().is_empty() { format!("signed by {}", signer.trim()) } else { "unsigned".to_string() };
+                        let prev = self.tracker.trust_program(crate::core::tracker::TrustedProgram {
+                            name: pname, path, signed, signer, at: now });
+                        self.after_trust_change(&name, now);
+                        let undo = match prev { Some(p) => UndoOp::RetrustProgram(p), None => UndoOp::UntrustProgram(name.clone()) };
+                        (format!("trusted while its file and signer stay the same ({})", who), true, Some(undo))
+                    }
+                }
+            }
+            Action::UntrustProgram(name) => match self.tracker.untrust_program(&name) {
+                Some(prev) => {
+                    self.after_trust_change(&name, now);
+                    ("trust taken away \u{2014} judged by its evidence again".into(), true, Some(UndoOp::RetrustProgram(prev)))
+                }
+                None => ("it wasn't trusted".into(), true, None),
+            },
+            Action::BlockProgram { .. } | Action::UnblockProgram { .. } if !self.is_elevated => (needs_admin, false, None),
+            Action::BlockProgram { name, path } => {
+                if path.is_empty() || is_protected_process(&name) {
+                    ("refused \u{2014} Windows needs it, or its file is unknown".into(), false, None)
+                } else {
+                    self.fw_worker.submit_program_op(FwOp::BlockProgram, &path, FwOrigin::ProgramBlock);
+                    self.forget_program_lift(&path);
+                    ("block requested \u{2014} result in ALERTS".into(), true, Some(UndoOp::UnblockProgram { name, path }))
+                }
+            }
+            Action::UnblockProgram { name, path } => {
+                self.fw_worker.submit_program_op(FwOp::UnblockProgram, &path, FwOrigin::ProgramBlock);
+                self.forget_program_lift(&path); // saved: a reloaded lift would undo a later block
+                ("removal requested \u{2014} result in ALERTS".into(), true, Some(UndoOp::BlockProgram { name, path }))
+            }
             Action::KeepTrusting(ip) => {
                 self.tracker.keep_trusting(&ip);
                 let rows: Vec<usize> = self.records.iter().enumerate()
@@ -6887,12 +9639,15 @@ impl ThoughtSlayerApp {
                 for &i in &rows { self.records[i].verdict_reason.clear(); }
                 for i in rows { self.assess_record(i, now); }
                 self.records_gen = self.records_gen.wrapping_add(1);
-                ("kept \u{2014} you'll be asked again when the threat lists change".into(), true, None)
+                ("kept \u{2014} you'll be asked again when the threat lists change".into(), true, Some(UndoOp::Recontest(ip)))
             }
             Action::AddTuneRule { tag, process, publisher } => {
-                self.tuning.add_rule(&tag, &process, &publisher, now);
-                (format!("{} alerts for {} silenced for 90 days", tag, process), true,
-                 Some(UndoOp::DropTuneRule { tag, process, publisher }))
+                if self.tuning.add_rule(&tag, &process, &publisher, now) == 0 {
+                    (format!("{} alerts can't be silenced: they only fire on what no legitimate program does", tag), false, None)
+                } else {
+                    (format!("{} alerts for {} silenced for 90 days", tag, process), true,
+                     Some(UndoOp::DropTuneRule { tag, process, publisher }))
+                }
             }
             Action::RemoveTuneRule { id, tag, process, publisher } => {
                 self.tuning.remove(id);
@@ -6905,8 +9660,16 @@ impl ThoughtSlayerApp {
                 ("your mark removed".into(), true, Some(UndoOp::RestoreMark { ip, prev }))
             }
             Action::Thaw { pid, name: _ } => {
+                // Its undo freezes it again, with the time it had left (or
+                // until you thaw it).
+                self.freezer.reconcile(ProcessResolver::process_start_unix, crate::core::containment::is_gone);
+                let redo = self.freezer.get(pid).filter(|f| f.suspended).map(|f| UndoOp::Refreeze {
+                    pid, name: f.name.clone(), path: f.path.clone(),
+                    minutes: f.until.map_or(0, |t| (((t - now) / 60.0).ceil() as u32).max(1)),
+                });
                 let (msg, ok) = self.thaw_process(pid, "by you");
-                (msg, ok, None)
+                let thawed = ok && self.freezer.get(pid).is_none() && !msg.contains("already exited");
+                (msg, ok, redo.filter(|_| thawed))
             }
             Action::TrustDevice { mac } => {
                 self.lan.set_trusted(&mac, true);
@@ -6922,6 +9685,16 @@ impl ThoughtSlayerApp {
                      else { "off \u{2014} no more names are asked of your DNS server".into() },
                      true, Some(UndoOp::SetHostnameLookups(!on)))
                 }
+            }
+            Action::SetAutostart(_) if !self.is_elevated => (needs_admin, false, None),
+            Action::SetAutostart(on) => {
+                // Recorded when the worker has read the result back.
+                self.autostart_asked |= on;
+                let sent = self.autostart.ask(Some(on));
+                let note = if sent { format!("{} \u{2014} asked Windows", what) }
+                           else { "the Start with Windows worker isn't running \u{2014} nothing changed".to_string() };
+                self.action_view.note = Some((note, sent));
+                return;
             }
             Action::ArmDeception => {
                 if self.deception.is_enabled() {
@@ -7000,6 +9773,10 @@ impl ThoughtSlayerApp {
                     Err(msg) => (format!("not removed \u{2014} {}", msg), false, None),
                 }
             }
+            Action::Snooze { case, until } => {
+                self.dismissals.snooze(&case, until);
+                ("back on the list in an hour".into(), true, Some(UndoOp::Restore { case }))
+            }
             Action::Dismiss { case, fresh } => {
                 // A6: count this shape (detection + program + publisher).
                 let shape = self.ac_cache.as_ref().and_then(|(_, cs)| cs.iter().find(|c| c.id == case)).and_then(|c| {
@@ -7017,7 +9794,9 @@ impl ThoughtSlayerApp {
                  else { "taken off the list".into() }, true, Some(UndoOp::Restore { case }))
             }
         };
-        self.action_history.record(now, what.clone(), outcome.clone(), ok, undo);
+        let undoable = ok && undo.is_some();
+        let id = self.action_history.record(now, what.clone(), outcome.clone(), ok, undo);
+        if undoable { self.last_action_record = Some(id); }
         self.action_history.save_if_dirty();
         self.action_view.note = Some((format!("{} \u{2014} {}", what, outcome), ok));
     }
@@ -7030,6 +9809,7 @@ impl ThoughtSlayerApp {
             .find(|r| r.id == id)
             .and_then(|r| r.undo.as_ref())
             .map_or(false, |u| matches!(u, UndoOp::Block(_) | UndoOp::Unblock(_) | UndoOp::OpenDoor { .. } | UndoOp::CloseDoor { .. }
+                    | UndoOp::BlockProgram { .. } | UndoOp::UnblockProgram { .. }
                     | UndoOp::RestoreFeature { .. } | UndoOp::TurnOffFeature { .. })
                 || matches!(u, UndoOp::RestoreStartup { entry, .. } if entry.loc.machine_wide()));
         if needs_admin && !self.is_elevated {
@@ -7039,8 +9819,18 @@ impl ThoughtSlayerApp {
         let Some(op) = self.action_history.take_undo(id) else { return };
         let what = format!("Undo: {}", op.label());
         let (outcome, ok): (String, bool) = match op {
-            UndoOp::Unblock(ip) => { self.fw_worker.submit(FwOp::Unblock, &ip, FwOrigin::Manual); ("requested".into(), true) }
-            UndoOp::Block(ip)   => { self.fw_worker.submit(FwOp::Block, &ip, FwOrigin::Manual); ("requested".into(), true) }
+            // Undo of an address block: that block only — per-app rules made
+            // before or since for the same address stay.
+            UndoOp::Unblock(ip) => {
+                self.fw_worker.submit(FwOp::UnblockWide, &ip, FwOrigin::Manual);
+                self.forget_ip_lift(&ip);
+                ("requested".into(), true)
+            }
+            UndoOp::Block(ip)   => {
+                self.fw_worker.submit(FwOp::Block, &ip, FwOrigin::Manual);
+                self.forget_ip_lift(&ip);
+                ("requested".into(), true)
+            }
             UndoOp::OpenDoor { target, scope } => {
                 self.fw_worker.submit_door(FwOp::OpenDoor, target, scope, FwOrigin::Manual);
                 ("requested".into(), true)
@@ -7071,9 +9861,11 @@ impl ThoughtSlayerApp {
                 });
                 ("restored".into(), true)
             }
-            UndoOp::RemoveAllow { process, ip, remove_policy } => {
+            UndoOp::RemoveAllow { process, ip, remove_policy, cidr, port } => {
+                // Exactly what the allow added: an address that was already
+                // on the list stays, and a port it added goes with it.
                 let changed = if remove_policy { self.policy_engine().remove(&process) }
-                              else { self.policy_engine().disallow(&process, &ip) };
+                              else { self.policy_engine().unallow(&process, cidr.then_some(ip.as_str()), port) };
                 self.reevaluate_policy(&process);
                 (if changed { "removed".into() } else { "nothing to remove".into() }, true)
             }
@@ -7091,7 +9883,50 @@ impl ThoughtSlayerApp {
                 (if on { "on".into() } else { "off".into() }, true)
             }
             UndoOp::Restore { case } => { self.dismissals.restore(&case); ("back on the list".into(), true) }
+            UndoOp::SetAutostart(on) => {
+                self.autostart_asked |= on;
+                let sent = self.is_elevated && self.autostart.ask(Some(on));
+                (if sent { "asked Windows \u{2014} the result is in HISTORY".into() }
+                 else { "needs Administrator \u{2014} nothing changed".into() }, sent)
+            }
             UndoOp::Thaw { pid, .. } => self.thaw_process(pid, "undo"),
+            // Freeze it again through the normal path (PID re-checked; it
+            // lands in HISTORY as a freeze, with its own undo).
+            UndoOp::Refreeze { pid, name, path, minutes } => {
+                self.run_action(Action::Freeze { pid, name, path, minutes });
+                return;
+            }
+            UndoOp::Recontest(ip) => {
+                self.tracker.unkeep_trusting(&ip);
+                if let Some((src, at)) = self.tracker.contest(&ip) {
+                    let reason = contested_reason(&src, at);
+                    for r in self.records.iter_mut().filter(|r| r.key.remote_addr == ip && r.classification == Classification::Friend) {
+                        r.verdict_reason = reason.clone();
+                    }
+                    self.records_gen = self.records_gen.wrapping_add(1);
+                    ("the threat-list conflict is shown again".into(), true)
+                } else { ("nothing to show \u{2014} it's no longer marked FRIEND, or no longer on a list".into(), true) }
+            }
+            UndoOp::UntrustProgram(name) => match self.tracker.untrust_program(&name) {
+                Some(_) => { self.after_trust_change(&name, now); ("no longer trusted".into(), true) }
+                None => ("it wasn't trusted".into(), true),
+            },
+            UndoOp::RetrustProgram(t) => {
+                let name = t.name.clone();
+                self.tracker.trust_program(t);
+                self.after_trust_change(&name, now);
+                ("trusted again (the same file and signer as before)".into(), true)
+            }
+            UndoOp::UnblockProgram { path, .. } => {
+                self.fw_worker.submit_program_op(FwOp::UnblockProgram, &path, FwOrigin::ProgramBlock);
+                self.forget_program_lift(&path);
+                ("requested".into(), true)
+            }
+            UndoOp::BlockProgram { path, .. } => {
+                self.fw_worker.submit_program_op(FwOp::BlockProgram, &path, FwOrigin::ProgramBlock);
+                self.forget_program_lift(&path);
+                ("requested".into(), true)
+            }
             UndoOp::DropTuneRule { tag, process, publisher } => {
                 let id = self.tuning.rules().iter()
                     .find(|r| r.tag.eq_ignore_ascii_case(&tag) && r.process == process.to_ascii_lowercase()
@@ -7101,6 +9936,14 @@ impl ThoughtSlayerApp {
             UndoOp::ReaddTuneRule { tag, process, publisher } => {
                 self.tuning.add_rule(&tag, &process, &publisher, now);
                 ("rule restored".into(), true)
+            }
+            UndoOp::LiftContainment { incident, names } => {
+                let before = self.contained.len();
+                self.contained.retain(|c| c.incident != incident);
+                let lifted = self.contained.len() != before;
+                self.remember_lifted(incident);
+                if lifted { self.alerts.push(format!("Containment lifted: {}", names), AlertTag::Policy); }
+                (if lifted { "containment lifted".into() } else { "it had already ended".into() }, lifted)
             }
             UndoOp::DropPolicy { process } => {
                 let changed = self.policy_engine().remove(&process);
@@ -7124,6 +9967,9 @@ impl ThoughtSlayerApp {
                 }
             }
         };
+        // It didn't go through: the undo stays on offer (it was used up at
+        // once, so a refused or failed restore could never be tried again).
+        if !ok { self.action_history.rearm_undo(id); }
         self.action_history.record(now, what.clone(), outcome.clone(), ok, None);
         self.action_history.save_if_dirty();
         self.action_view.note = Some((format!("{} \u{2014} {}", what, outcome), ok));
@@ -7208,6 +10054,10 @@ impl ThoughtSlayerApp {
             headline, program: process.to_string(), pids: pids.clone(), ..Default::default()
         };
         if let Some(r) = recs.first() { c.lineage = r.spawn_chain.clone(); }
+        // How it was started — redacted: a case file is made to be shared.
+        c.command = pids.iter().filter_map(|&p| crate::core::process_resolver::command_line(p))
+            .map(|cmd| crate::core::process_resolver::redact_command_line(&cmd))
+            .next().unwrap_or_default();
         // Every file this name runs from, each with its own facts ("2+ copies").
         let mut paths: Vec<String> = recs.iter().map(|r| r.process_path.clone()).filter(|p| !p.is_empty()).collect();
         paths.sort_by_key(|p| p.to_lowercase());
@@ -7225,6 +10075,7 @@ impl ThoughtSlayerApp {
                     else { "not signed by any publisher".into() },
                 location: self.identity.classify(&path).label().to_string(),
                 sha256: self.exe_hash_cache.get(&path).cloned().flatten().unwrap_or_default(),
+                claims: self.version_cache.get(&path).and_then(|v| v.words()).unwrap_or_default(),
                 ..Default::default()
             };
             if let Some((Some(m), created)) = self.motw_cache.get(&path) {
@@ -7235,8 +10086,14 @@ impl ThoughtSlayerApp {
             }
             c.files.push(f);
         }
-        c.services = pids.iter().filter_map(|p| self.table.services.get(p)).map(|s| s.full.clone())
-            .filter(|s| !s.is_empty()).collect::<Vec<_>>().join("; ");
+        c.services = pids.iter().flat_map(|&p| self.services.for_pid(p).iter()).map(|s| {
+            let name = if s.display.is_empty() || s.display == s.name { s.name.clone() } else { format!("{} ({})", s.display, s.name) };
+            match self.services.identity(&s.name).filter(|id| id.error.is_none()) {
+                Some(id) => format!("{}: {}, {}, runs as {}", name, if id.code.is_empty() { "no code file" } else { id.code_file() },
+                    id.publisher_words(), crate::core::service_identity::account_words(&id.account)),
+                None => name,
+            }
+        }).collect::<Vec<_>>().join("; ");
         for r in recs.iter().filter(|r| r.key.protocol != "UDP" && !r.key.remote_addr.is_empty()).take(200) {
             let host = self.dns_prov.host_of(&r.key.remote_addr).map(str::to_string)
                 .or_else(|| self.dns_cache.get(&r.key.remote_addr).filter(|h| !h.is_empty()).cloned())
@@ -7291,104 +10148,1829 @@ impl ThoughtSlayerApp {
         }
     }
 
+    /// Open the inspector on one conversation. It docks only in MONITOR and
+    /// MAP, so from any other view (the Action Center's Inspect, the
+    /// dashboard's "Look now", the palette) go to MONITOR and remember where
+    /// to come back to.
     fn open_inspect(&mut self, ip: String, process: String, anchor: Option<egui::Pos2>) {
+        if matches!(self.view, MainView::Monitor | MainView::Map) {
+            self.inspect_return = None;
+        } else {
+            self.inspect_return = Some(self.view);
+            self.view = MainView::Monitor;
+        }
         self.inspect_target = Some((ip, process));
         self.inspect_anchor = anchor;
         self.inspect_reposition = true;
     }
 
-    fn show_inspect_panel(&mut self, ctx: &egui::Context) {
+    /// MAP, full view (board D): the header (title, what to show, the time
+    /// window), the map on its plate, and the replay strip under it.
+    fn show_map_view(&mut self, ui: &mut egui::Ui) {
+        let now = now_unix_secs();
+        // Counts per kind inside the window (whatever the chips say).
+        let (mut foe_n, mut unk_n, mut rou_n, mut inb_n) = (0usize, 0usize, 0usize, 0usize);
+        {
+            let (sf, su, sr) = (self.map_show_foe, self.map_show_unk, self.map_show_rou);
+            self.map_show_foe = true; self.map_show_unk = true; self.map_show_rou = true;
+            let shown = self.map_shown_fn(now);
+            for n in self.map_nodes.iter().filter(|n| shown(n)) {
+                match n.cls {
+                    Classification::Foe => foe_n += 1,
+                    Classification::Unknown if n.live && n.routine => rou_n += 1,
+                    Classification::Unknown => unk_n += 1,
+                    Classification::Friend => {}
+                }
+                if n.inbound { inb_n += 1; }
+            }
+            self.map_show_foe = sf; self.map_show_unk = su; self.map_show_rou = sr;
+        }
+
+        // ── Header ──
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(egui::RichText::new("WHERE IT ALL GOES").font(theme::display(22.0)).color(theme::COLOR_GOLD_BRIGHT));
+            ui.add_space(6.0);
+            for (i, (label, n, mk, tip)) in [
+                ("Foe", foe_n, Some(theme::Mark::Foe), "Places on your foe list or a threat list"),
+                ("Unknown", unk_n, Some(theme::Mark::Unknown), "Places nothing explains yet"),
+                ("Routine", rou_n, Some(theme::Mark::Routine), "Places the evidence explains"),
+                ("Inbound", inb_n, None, "Conversations someone else opened into this computer (and its open doors)"),
+            ].into_iter().enumerate() {
+                let on = [self.map_show_foe, self.map_show_unk, self.map_show_rou, self.map_show_exposure][i];
+                let label = if i == 3 { "\u{2198} Inbound" } else { label };
+                if theme::chip(ui, on, label, Some(&n.to_string()), mk).on_hover_text(tip).clicked() {
+                    match i { 0 => self.map_show_foe = !on, 1 => self.map_show_unk = !on, 2 => self.map_show_rou = !on, _ => self.map_show_exposure = !on }
+                }
+            }
+            // U7: one program on the map.
+            let focus = self.map_focus.clone();
+            let mut pick: Option<Option<String>> = None;
+            let mut progs: Vec<(String, usize)> = Vec::new();
+            for n in self.map_nodes.iter().filter(|n| n.live && !n.process.is_empty()
+                && !crate::core::process_resolver::is_placeholder_name(&n.process)) {
+                match progs.iter_mut().find(|p| p.0.eq_ignore_ascii_case(&n.process)) {
+                    Some(p) => p.1 += n.conns,
+                    None => progs.push((n.process.clone(), n.conns)),
+                }
+            }
+            progs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+            let label = match &focus { Some(f) => format!("Program: {} \u{25BE}", f), None => "Program \u{25BE}".to_string() };
+            ui.menu_button(egui::RichText::new(label).font(theme::mono(theme::FS_SM)).color(if focus.is_some() { theme::COLOR_GOLD_BRIGHT } else { theme::COLOR_TEXT_2 }), |ui| {
+                ui.set_min_width(280.0);
+                if focus.is_some() && ui.button("Show every program").clicked() { pick = Some(None); ui.close_menu(); }
+                if progs.is_empty() { ui.label(egui::RichText::new("No program is on the map right now").font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_DIM)); }
+                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    for (name, c) in &progs {
+                        let sel = focus.as_deref().map_or(false, |f| f.eq_ignore_ascii_case(name));
+                        if ui.selectable_label(sel, egui::RichText::new(format!("{}  \u{00B7} {}", name, c)).font(theme::mono(theme::FS_SM))).clicked() {
+                            pick = Some(Some(name.clone())); ui.close_menu();
+                        }
+                    }
+                });
+            }).response.on_hover_text("Show one program on the map \u{2014} everything else dims");
+            if let Some(p) = pick { self.set_map_focus(p); }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(i) = theme::segmented(ui, "map_window", self.map_window as usize, &["Live", "1 h", "24 h", "7 d"]) {
+                    self.map_window = i as u8;
+                    self.map_brush = None;
+                    self.map_replay = None;
+                    self.map_nodes_at = 0.0; // re-read the log for the new window
+                }
+            });
+        });
+        ui.add_space(10.0);
+
+        // ── The map, on its plate ──
+        let replay_h = 72.0;
+        let avail = ui.available_rect_before_wrap();
+        let stage = egui::Rect::from_min_max(avail.min, egui::pos2(avail.right(), avail.bottom() - replay_h - 12.0));
+        ui.allocate_ui_at_rect(stage, |ui| {
+            ui.set_clip_rect(stage);
+            self.show_map_tab(ui);
+        });
+        ui.painter().rect_stroke(stage, 4.0, egui::Stroke::new(1.0_f32, theme::COLOR_HAIR));
+
+        // ── Replay strip ──
+        let strip = egui::Rect::from_min_max(egui::pos2(avail.left(), stage.bottom() + 12.0), avail.max);
+        ui.allocate_ui_at_rect(strip, |ui| self.show_map_replay(ui, now));
+    }
+
+    /// The replay strip: connections over the window as a line, the moment
+    /// that mattered marked, a brush to look at one stretch, and a replay.
+    fn show_map_replay(&mut self, ui: &mut egui::Ui, now: f64) {
+        let span = map_window_secs(self.map_window).unwrap_or(3_600.0);
+        let t0 = now - span;
+        const B: usize = 60;
+        let mut buckets = [0u32; B];
+        let mut add = |t: f64| {
+            if t >= t0 && t <= now {
+                let i = (((t - t0) / span) * B as f64) as usize;
+                buckets[i.min(B - 1)] += 1;
+            }
+        };
+        for e in self.conn_log.entries() { add(e.timestamp); }
+        for r in &self.records { add(r.first_seen); }
+        let max = buckets.iter().copied().max().unwrap_or(0).max(1);
+        // The most serious detection in the window (the marker).
+        let mark = self.signals.iter().filter(|s| s.ts >= t0).max_by_key(|s| (s.severity, (s.ts * 1000.0) as i64))
+            .map(|s| (s.ts, format!("{} {}", s.kind.tag(), if s.process.is_empty() { String::new() } else { s.process.clone() })));
+        // Replay: the brush sweeps the window in 8 s.
+        if let Some(st) = self.map_replay {
+            let k = ((now - st) / 8.0).clamp(0.0, 1.0);
+            if k >= 1.0 { self.map_replay = None; self.map_brush = None; }
+            else { self.map_brush = Some((t0, t0 + span * k)); ui.ctx().request_repaint_after(std::time::Duration::from_millis(66)); }
+        }
+        theme::panel_with(ui, theme::panel_frame().inner_margin(egui::Margin::symmetric(14.0, 10.0)), theme::P_PHOSPHOR, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                let playing = self.map_replay.is_some();
+                let r = theme::icon_button(ui, 26.0, true, |p, ir, c| {
+                    if playing { p.rect_filled(ir, 1.0, c); }
+                    else { p.add(egui::Shape::convex_polygon(vec![ir.left_top(), egui::pos2(ir.right(), ir.center().y), ir.left_bottom()], c, egui::Stroke::NONE)); }
+                }).on_hover_text(if playing { "Stop the replay" } else { "Replay this window: places appear on the map in the order they were seen" });
+                if r.clicked() {
+                    if playing { self.map_replay = None; self.map_brush = None; } else { self.map_replay = Some(now); }
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    let w = ui.available_width();
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 34.0), egui::Sense::click_and_drag());
+                    let p = ui.painter();
+                    let x_of = |t: f64| rect.left() + rect.width() * ((t - t0) / span) as f32;
+                    let t_of = |x: f32| t0 + span * ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
+                    // The line.
+                    let pts: Vec<egui::Pos2> = buckets.iter().enumerate().map(|(i, v)| egui::pos2(
+                        rect.left() + rect.width() * (i as f32 + 0.5) / B as f32,
+                        rect.bottom() - 2.0 - (rect.height() - 6.0) * (*v as f32 / max as f32))).collect();
+                    p.add(egui::Shape::line(pts, egui::Stroke::new(1.2_f32, theme::P_PHOSPHOR)));
+                    // The brush.
+                    if resp.drag_started() { if let Some(pp) = resp.interact_pointer_pos() { let t = t_of(pp.x); self.map_brush = Some((t, t)); self.map_replay = None; } }
+                    if resp.dragged() {
+                        if let (Some(pp), Some((a, _))) = (resp.interact_pointer_pos(), self.map_brush) { self.map_brush = Some((a, t_of(pp.x))); }
+                    }
+                    if resp.drag_stopped() {
+                        if let Some((a, b)) = self.map_brush {
+                            let (a, b) = (a.min(b), a.max(b));
+                            self.map_brush = if b - a < span / B as f64 { None } else { Some((a, b)) };
+                        }
+                    }
+                    if resp.clicked() { self.map_brush = None; self.map_replay = None; }
+                    if let Some((a, b)) = self.map_brush {
+                        let (a, b) = (a.min(b), a.max(b));
+                        let br = egui::Rect::from_x_y_ranges(x_of(a)..=x_of(b).max(x_of(a) + 2.0), rect.y_range());
+                        p.rect_filled(br, 0.0, theme::P_PHOSPHOR.gamma_multiply(0.10));
+                        p.rect_stroke(br, 0.0, egui::Stroke::new(1.0_f32, theme::COLOR_GOLD_BRIGHT.gamma_multiply(0.5)));
+                    }
+                    if let Some((ts, _)) = &mark {
+                        dashed_vline(p, x_of(*ts), rect.top()..=rect.bottom(), theme::SEV_HIGH.gamma_multiply(0.7));
+                    }
+                    resp.on_hover_cursor(egui::CursorIcon::Crosshair)
+                        .on_hover_text("Drag to look at one stretch of time; click to clear it");
+                    // Labels: the window's start, the marked moment under its line, now.
+                    let hm = |t: f64| { use chrono::TimeZone; chrono::Local.timestamp_opt(t as i64, 0).single()
+                        .map(|d| d.format(if span > 86_400.0 { "%b %d %H:%M" } else { "%H:%M" }).to_string()).unwrap_or_default() };
+                    let (lr, _) = ui.allocate_exact_size(egui::vec2(w, 14.0), egui::Sense::hover());
+                    let p = ui.painter();
+                    let f = theme::mono(theme::FS_XS - 0.5);
+                    let left = p.text(lr.left_center(), egui::Align2::LEFT_CENTER, hm(t0), f.clone(), theme::COLOR_TEXT_DIM);
+                    let right_txt = match self.map_brush {
+                        Some((a, b)) => format!("{}\u{2013}{} \u{00B7} click to clear", hm(a.min(b)), hm(a.max(b))),
+                        None => "now \u{00B7} drag to choose a window".to_string(),
+                    };
+                    let right = p.text(lr.right_center(), egui::Align2::RIGHT_CENTER, right_txt, f.clone(), theme::COLOR_TEXT_DIM);
+                    if let Some((ts, what)) = &mark {
+                        let g = p.layout_no_wrap(format!("\u{25B2} {} {}", hm(*ts), what), f.clone(), theme::SEV_HIGH);
+                        let x = (rect.left() + rect.width() * ((*ts - t0) / span) as f32 - g.size().x / 2.0)
+                            .clamp(left.right() + 16.0, (right.left() - 16.0 - g.size().x).max(left.right() + 16.0));
+                        p.galley(egui::pos2(x, lr.center().y - g.size().y / 2.0), g, theme::SEV_HIGH);
+                    }
+                });
+            });
+        });
+    }
+
+    /// MAP's right rail (board D): the selected place in plain words, every
+    /// country with its verdict mix, and the layers.
+    fn show_map_rail(&mut self, ctx: &egui::Context) {
+        // country code → (name, foe, unknown, routine, friend)
+        let mut by: std::collections::BTreeMap<String, (String, usize, usize, usize, usize)> = Default::default();
+        for r in &self.records {
+            if r.geo.country_code.is_empty() || r.key.remote_addr.is_empty()
+                || crate::utils::net::is_local_ip(&r.key.remote_addr) { continue; }
+            let e = by.entry(r.geo.country_code.clone()).or_insert((r.geo.country_name.clone(), 0, 0, 0, 0));
+            match theme::classification_mark(r.classification, r.evidence.routine) {
+                theme::Mark::Foe => e.1 += 1,
+                theme::Mark::Friend => e.4 += 1,
+                theme::Mark::Routine => e.3 += 1,
+                _ => e.2 += 1,
+            }
+        }
+        let mut rows: Vec<(String, String, usize, usize, usize, usize)> =
+            by.into_iter().map(|(cc, (n, f, u, r, fr))| (cc, n, f, u, r, fr)).collect();
+        rows.sort_by(|a, b| (b.2, b.2 + b.3 + b.4 + b.5).cmp(&(a.2, a.2 + a.3 + a.4 + a.5)));
+
+        // The selection: what the user picked, else the most pressing place.
+        // A pick the card can't describe any more is dropped, and a place the
+        // map no longer shows (its time passed, its chip is off) gives way to
+        // the auto-pick — never to an empty card.
+        let mut card = self.map_card();
+        if card.is_none() { self.map_sel = None; }
+        if self.map_pick.is_some() && card.as_ref().map_or(true, |c| c.inspect.is_none()) { self.map_pick = None; }
+        if self.map_sel.is_none() {
+            let shown = self.map_shown_fn(now_unix_secs());
+            let pick = self.map_nodes.iter().filter(|n| n.live && shown(n) && n.cls == Classification::Foe).max_by_key(|n| n.conns)
+                .or_else(|| self.map_nodes.iter().filter(|n| n.live && shown(n)).max_by_key(|n| n.conns));
+            if let Some(n) = pick { self.map_sel = Some(MapSel::Place(vec![n.ip.clone()])); }
+            card = self.map_card();
+        }
+        let geo_note = match self.geo.city_info() {
+            Some(i) => format!("Places come from {} on this PC. Nothing is looked up online.{}", i.name(),
+                i.attribution().map(|a| format!(" {}.", a)).unwrap_or_default()),
+            None => "No places database yet: the map can't place anything. Get one in Actions \u{2192} Tools.".to_string(),
+        };
+        let mut search: Option<String> = None;
+        let mut block: Vec<String> = Vec::new();
+        let mut pick_cc: Option<String> = None;
+        let mut inspect: Option<(String, String)> = None;
+        let mut whole = false;
+        let sel_cc = match &self.map_sel { Some(MapSel::Country(c)) => Some(c.clone()), _ => None };
+        let elevated = self.is_elevated;
+        egui::SidePanel::right("map_rail")
+            .exact_width(372.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::none().fill(theme::COLOR_BG).inner_margin(egui::Margin { left: 0.0, right: 16.0, top: 16.0, bottom: 16.0 }))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().id_source("map_rail_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 14.0;
+                    let w = ui.available_width();
+                    // ── SELECTED ──
+                    let foe = card.as_ref().map_or(false, |c| c.foe);
+                    let frame = theme::panel_frame().inner_margin(egui::Margin::same(16.0))
+                        .stroke(egui::Stroke::new(1.0_f32, if foe { theme::SEV_CRITICAL.gamma_multiply(0.55) } else { theme::COLOR_HAIR }));
+                    theme::panel_with(ui, frame, if foe { theme::SEV_CRITICAL } else { theme::P_PHOSPHOR }, |ui| {
+                        ui.set_width(w - 32.0);
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        dash_head(ui, "selected", card.as_ref().map(|c| c.cc.as_str()).filter(|c| !c.is_empty()));
+                        match &card {
+                            None => {
+                                ui.label(egui::RichText::new("Nothing on the map yet. Click a place to see who talks there.")
+                                    .font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_2));
+                            }
+                            Some(c) => {
+                                ui.add(egui::Label::new(egui::RichText::new(&c.title).font(theme::strong(17.0)).color(theme::COLOR_TEXT)).wrap());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                    theme::pill(ui, c.mark, if c.foe { Some("Foe pressure") } else { None });
+                                    for t in &c.tags { infra_tag(ui, t); }
+                                });
+                                ui.add(egui::Label::new(egui::RichText::new(&c.plain).font(theme::mono(theme::FS_MD)).color(theme::COLOR_TEXT_2)).wrap());
+                                // One connection: what it is, label → value.
+                                if !c.facts.is_empty() {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    const KEY_W: f32 = 92.0;
+                                    for (k, v) in &c.facts {
+                                        let mut job = egui::text::LayoutJob::single_section(v.clone(),
+                                            egui::TextFormat { font_id: theme::mono(theme::FS_SM), color: theme::COLOR_TEXT, ..Default::default() });
+                                        job.wrap.max_width = ui.available_width() - KEY_W;
+                                        let g = ui.painter().layout_job(job);
+                                        let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), g.size().y.max(14.0)), egui::Sense::hover());
+                                        let p = ui.painter();
+                                        let kg = p.layout_no_wrap(k.to_uppercase(), theme::strong(theme::FS_XS - 1.0), theme::COLOR_TEXT_DIM);
+                                        p.galley(egui::pos2(row.left(), row.top() + 1.0), kg, theme::COLOR_TEXT_DIM);
+                                        p.galley(egui::pos2(row.left() + KEY_W, row.top()), g, theme::COLOR_TEXT);
+                                    }
+                                    ui.spacing_mut().item_spacing.y = 10.0;
+                                }
+                                let (sep, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+                                ui.painter().hline(sep.x_range(), sep.center().y, egui::Stroke::new(1.0_f32, theme::COLOR_HAIR));
+                                ui.columns(3, |col| {
+                                    for (i, (k, v)) in c.stats.iter().enumerate() {
+                                        col[i].label(theme::lbl(k));
+                                        col[i].label(egui::RichText::new(v.as_str()).font(theme::display(26.0)).color(theme::COLOR_TEXT));
+                                    }
+                                });
+                                // One connection: the facts behind its verdict, each with its sign.
+                                if !c.why.is_empty() {
+                                    ui.label(theme::lbl("why"));
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    for (wgt, text) in &c.why {
+                                        let col = if *wgt > 0 { theme::EVIDENCE_POS } else if *wgt < 0 { theme::EVIDENCE_NEG } else { theme::COLOR_TEXT_DIM };
+                                        let sign = if *wgt > 0 { "+" } else if *wgt < 0 { "\u{2212}" } else { "\u{00B7}" };
+                                        let mut job = egui::text::LayoutJob::single_section(text.clone(),
+                                            egui::TextFormat { font_id: theme::mono(theme::FS_SM), color: theme::COLOR_TEXT_2, ..Default::default() });
+                                        job.wrap.max_width = ui.available_width() - 18.0;
+                                        let g = ui.painter().layout_job(job);
+                                        let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), g.size().y.max(14.0) + 4.0), egui::Sense::hover());
+                                        let p = ui.painter();
+                                        p.text(egui::pos2(row.left() + 5.0, row.top() + 2.0 + g.size().y.min(16.0) / 2.0), egui::Align2::CENTER_CENTER, sign, theme::strong(theme::FS_SM + 1.0), col);
+                                        p.galley(egui::pos2(row.left() + 18.0, row.top() + 2.0), g, theme::COLOR_TEXT_2);
+                                    }
+                                    ui.spacing_mut().item_spacing.y = 10.0;
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                                    if let Some(t) = &c.inspect {
+                                        if theme::button(ui, theme::Btn::Secondary, "Inspect", true, true)
+                                            .on_hover_text("Everything known about this conversation, with each fact's weight").clicked() { inspect = Some(t.clone()); }
+                                    }
+                                    if theme::button(ui, theme::Btn::Secondary, "Show in Monitor", true, true).clicked() { search = Some(c.search.clone()); }
+                                    if c.foe {
+                                        let b = theme::button(ui, theme::Btn::Danger, "Block this server\u{2026}", true, elevated && !c.ips.is_empty());
+                                        if elevated {
+                                            if b.on_hover_text(format!("Block {} (listed and removable in the Alerts tab)", c.ips.join(", "))).clicked() {
+                                                block = c.ips.clone();
+                                            }
+                                        } else { b.on_hover_text("Needs Administrator \u{2014} use Restart as admin to turn it on."); }
+                                    }
+                                    if let Some(n) = c.whole {
+                                        let label = if n > 1 { format!("\u{2039} Whole place \u{00B7} {} addresses", n) } else { "\u{2039} Whole place".to_string() };
+                                        if theme::button(ui, theme::Btn::Quiet, &label, true, true)
+                                            .on_hover_text("Back to everything at this place").clicked() { whole = true; }
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    // ── COUNTRIES ──
+                    theme::panel_with(ui, theme::panel_frame().inner_margin(egui::Margin::same(12.0)), theme::P_PHOSPHOR, |ui| {
+                        ui.set_width(w - 24.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.horizontal(|ui| {
+                            ui.add_space(6.0);
+                            ui.label(theme::lbl("countries"));
+                            let rw = ui.available_width() - 60.0;
+                            if rw > 20.0 { let (r, _) = ui.allocate_exact_size(egui::vec2(rw, 7.0), egui::Sense::hover()); theme::paint_rule(ui.painter(), r); }
+                            ui.label(theme::lbl("talks"));
+                        });
+                        ui.add_space(4.0);
+                        if rows.is_empty() {
+                            ui.label(egui::RichText::new("No located conversations yet.").font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_DIM));
+                        }
+                        for (cc, name, f, u, r, fr) in rows.iter().take(14) {
+                            let n = f + u + r + fr;
+                            let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
+                            let p = ui.painter();
+                            let on = sel_cc.as_deref() == Some(cc.as_str());
+                            if on { p.rect_filled(row, 3.0, theme::P_PHOSPHOR.gamma_multiply(0.10)); }
+                            else if resp.hovered() { p.rect_filled(row, 3.0, theme::COLOR_PANEL_2); }
+                            let ty = row.top() + 12.0;
+                            p.text(egui::pos2(row.left() + 6.0, ty), egui::Align2::LEFT_CENTER, cc, theme::mono(theme::FS_SM), theme::COLOR_TEXT_DIM);
+                            let mut job = egui::text::LayoutJob::single_section(if name.is_empty() { cc.clone() } else { name.clone() },
+                                egui::TextFormat { font_id: theme::mono(theme::FS_SM + 0.5), color: theme::COLOR_TEXT, ..Default::default() });
+                            job.wrap = egui::text::TextWrapping::truncate_at_width(row.width() - 100.0);
+                            let g = p.layout_job(job);
+                            p.galley(egui::pos2(row.left() + 40.0, ty - g.size().y / 2.0), g, theme::COLOR_TEXT);
+                            p.text(egui::pos2(row.right() - 6.0, ty), egui::Align2::RIGHT_CENTER, n.to_string(), theme::mono(theme::FS_SM + 0.5), theme::COLOR_TEXT);
+                            let bar = egui::Rect::from_min_size(egui::pos2(row.left() + 40.0, row.bottom() - 10.0), egui::vec2(row.width() - 86.0, 5.0));
+                            dash_mix_bar(p, bar, &[(*f, theme::SEV_CRITICAL), (*u, theme::COLOR_UNKNOWN), (*r, theme::COLOR_ROUTINE), (*fr, theme::COLOR_FRIEND)]);
+                            let resp = resp.on_hover_text(format!("{}: {} foe \u{00B7} {} unknown \u{00B7} {} routine \u{00B7} {} friend",
+                                if name.is_empty() { cc } else { name }, f, u, r, fr)).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if resp.clicked() { pick_cc = Some(cc.clone()); }
+                        }
+                    });
+                    // ── LAYERS ──
+                    theme::panel_with(ui, theme::panel_frame().inner_margin(egui::Margin::symmetric(16.0, 14.0)), theme::P_PHOSPHOR, |ui| {
+                        ui.set_width(w - 32.0);
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        dash_head(ui, "layers", None);
+                        let lan_note = format!("{} device{}", self.lan.len(), if self.lan.len() == 1 { "" } else { "s" });
+                        let layers: [(&str, &str, &mut bool); 5] = [
+                            ("Conversations as arcs", "from home", &mut self.map_show_arcs),
+                            ("Threat pressure", "red isobars", &mut self.map_show_pressure),
+                            ("Recent trails", "last 24 h", &mut self.map_show_trails),
+                            ("Inbound", "who reached you", &mut self.map_show_exposure),
+                            ("Your network", lan_note.as_str(), &mut self.map_show_lan),
+                        ];
+                        for (name, note, on) in layers {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                theme::switch(ui, on);
+                                ui.label(egui::RichText::new(name).font(theme::mono(theme::FS_SM + 0.5)).color(theme::COLOR_TEXT));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(egui::RichText::new(note).font(theme::mono(theme::FS_XS)).color(theme::COLOR_TEXT_DIM));
+                                });
+                            });
+                        }
+                        let (sep, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+                        ui.painter().hline(sep.x_range(), sep.center().y, egui::Stroke::new(1.0_f32, theme::COLOR_HAIR));
+                        ui.add(egui::Label::new(egui::RichText::new(&geo_note).font(theme::mono(theme::FS_XS)).color(theme::COLOR_TEXT_DIM)).wrap());
+                    });
+                });
+            });
+        if let Some(cc) = pick_cc {
+            self.map_sel = if sel_cc.as_deref() == Some(cc.as_str()) { None } else { Some(MapSel::Country(cc)) };
+            self.map_pick = None;
+        }
+        if let Some(s) = search { self.table.search = s; self.view = MainView::Monitor; }
+        if whole { self.map_pick = None; self.map_menu = None; }
+        if let Some((ip, process)) = inspect { self.open_inspect(ip, process, None); }
+        for ip in block { self.table.pending_actions.push(TableAction::BlockIP(ip)); }
+    }
+
+    /// The SELECTED card's content: the picked connection if there is one,
+    /// else the place (its live records, plus the addresses the map shows
+    /// there from the log) or the country.
+    fn map_card(&self) -> Option<MapCard> {
+        let sel = self.map_sel.as_ref()?;
+        let now = now_unix_secs();
+        let shown = self.map_shown_fn(now);
+        // The place's addresses on the map now (live, or seen inside the window).
+        let place_nodes: Vec<&MapNode> = match sel {
+            MapSel::Place(ips) => self.map_nodes.iter().filter(|n| ips.contains(&n.ip) && shown(n)).collect(),
+            MapSel::Country(_) => Vec::new(),
+        };
+        if let (MapSel::Place(ips), Some(p)) = (sel, &self.map_pick) {
+            if ips.contains(&p.ip) {
+                if let Some(c) = self.map_pick_card_for(p, place_nodes.len().max(1)) { return Some(c); }
+            }
+        }
+        let recs: Vec<&ConnectionRecord> = match sel {
+            MapSel::Place(ips) => self.records.iter().filter(|r| ips.contains(&r.key.remote_addr)).collect(),
+            MapSel::Country(cc) => self.records.iter().filter(|r| &r.geo.country_code == cc && !r.key.remote_addr.is_empty()
+                && !crate::utils::net::is_local_ip(&r.key.remote_addr)).collect(),
+        };
+        let live_of = |r: &ConnectionRecord| !matches!(r.state.as_str(), "CLOSED" | "TIME_WAIT");
+        let Some(first) = recs.first() else {
+            // Nothing connected here now: say so, from what the map remembers.
+            let n0 = place_nodes.first()?;
+            let cls = place_nodes.iter().map(|n| n.cls).max_by_key(|&c| map_cls_rank(c)).unwrap_or(n0.cls);
+            let mark = theme::classification_mark(cls, false);
+            let mut progs: Vec<&str> = Vec::new();
+            for n in &place_nodes { if !n.process.is_empty() && !progs.contains(&n.process.as_str()) { progs.push(&n.process); } }
+            let last = place_nodes.iter().map(|n| n.last_seen).fold(0.0_f64, f64::max);
+            // The log's place for it (the map placed it from the same database).
+            let geo = self.conn_log.entries().iter().rev().find(|e| e.remote_addr == n0.ip).and_then(|e| e.geo.clone())
+                .unwrap_or_else(|| crate::core::models::GeoInfo { asn: n0.org.clone(), ..Default::default() });
+            let infra = crate::core::infra::classify(&geo.asn);
+            let what = place_words(asn_org(&geo.asn), infra, &geo.city, &geo.country_name);
+            let n = place_nodes.len();
+            let who = match progs.len() { 0 => "No named program".to_string(), 1 => progs[0].to_string(),
+                                          k => format!("{} and {} more", progs[0], k - 1) };
+            return Some(MapCard {
+                title: if n > 1 { format!("{} \u{00B7} {} addresses", what, n) } else { what },
+                plain: format!("Nothing is connected here now. {} talked here, last at {}.{}", who,
+                    fmt_hms(last).chars().take(5).collect::<String>(), verdict_words(mark, None)),
+                mark, foe: mark == theme::Mark::Foe, cc: geo.country_code.clone(),
+                tags: infra.map(|i| i.tag().to_string()).into_iter().collect(),
+                stats: [("talks", "0".into()), ("sent", "\u{2014}".into()), ("programs", progs.len().to_string())],
+                facts: Vec::new(), why: Vec::new(), inspect: None, whole: None,
+                search: if n == 1 { n0.ip.clone() } else if progs.len() == 1 { progs[0].to_string() } else { geo.country_name.clone() },
+                ips: place_nodes.iter().map(|n| n.ip.clone()).collect(),
+            });
+        };
+        let rank = |m: theme::Mark| match m { theme::Mark::Foe => 4, theme::Mark::Unknown => 3, theme::Mark::Friend => 1, _ => 2 };
+        let mut mark = theme::Mark::Routine;
+        let mut progs: Vec<&str> = Vec::new();
+        let mut ips: Vec<String> = Vec::new();
+        let mut live_ips: Vec<&str> = Vec::new();
+        let mut orgs: std::collections::HashMap<&str, usize> = Default::default();
+        for r in &recs {
+            let m = theme::classification_mark(r.classification, r.evidence.routine);
+            if rank(m) > rank(mark) { mark = m; }
+            if !r.process_name.is_empty() && !progs.contains(&r.process_name.as_str()) { progs.push(r.process_name.as_str()); }
+            if !ips.contains(&r.key.remote_addr) { ips.push(r.key.remote_addr.clone()); }
+            if live_of(r) && !live_ips.contains(&r.key.remote_addr.as_str()) { live_ips.push(r.key.remote_addr.as_str()); }
+            let org = asn_org(&r.geo.asn);
+            if !org.is_empty() { *orgs.entry(org).or_insert(0) += 1; }
+        }
+        // The same addresses the marker's list counts: the connected ones plus
+        // those the map shows there from the log.
+        for n in &place_nodes { if !ips.contains(&n.ip) { ips.push(n.ip.clone()); } }
+        let org = orgs.into_iter().max_by_key(|(_, k)| *k).map(|(o, _)| o.to_string()).unwrap_or_default();
+        let infra = crate::core::infra::classify(&first.geo.asn);
+        let foe = mark == theme::Mark::Foe;
+        let live = recs.iter().filter(|r| live_of(r)).count();
+        let sent: u64 = recs.iter().map(|r| r.tx_bytes).sum();
+        let since = recs.iter().map(|r| r.first_seen).fold(f64::INFINITY, f64::min);
+        let (title, plain) = match sel {
+            MapSel::Country(_) => (first.geo.country_name.clone(),
+                format!("{} conversation{} from {} program{}{}.", recs.len(), if recs.len() == 1 { "" } else { "s" },
+                    progs.len(), if progs.len() == 1 { "" } else { "s" },
+                    if org.is_empty() { String::new() } else { format!(", mostly with {}", org) })),
+            MapSel::Place(_) => {
+                let what = place_words(&org, infra, &first.geo.city, &first.geo.country_name);
+                let title = if ips.len() > 1 { format!("{} \u{00B7} {} addresses", what, ips.len()) } else { what };
+                let who = match progs.len() {
+                    0 => "No named program".to_string(),
+                    1 => format!("Only {}", progs[0]),
+                    2 => format!("{} and {}", progs[0], progs[1]),
+                    k => format!("{}, {} and {} more", progs[0], progs[1], k - 2),
+                };
+                let when = if since.is_finite() { format!(", first seen at {}", fmt_hms(since).chars().take(5).collect::<String>()) } else { String::new() };
+                let mut t = format!("{} talk{} here{}.", who, if progs.len() == 1 { "s" } else { "" }, when);
+                let ended = ips.len() - live_ips.len();
+                if ips.len() > 1 && ended > 0 {
+                    t.push_str(&format!(" {} of the {} addresses {} no live connection now.", ended, ips.len(), if ended == 1 { "has" } else { "have" }));
+                }
+                let reason = if foe { recs.iter().find(|r| r.classification == Classification::Foe && !r.verdict_reason.is_empty())
+                    .map(|r| r.verdict_reason.as_str()) } else { None };
+                t.push_str(&verdict_words(mark, reason));
+                (title, t)
+            }
+        };
+        Some(MapCard {
+            title, plain, mark, foe, cc: first.geo.country_code.clone(),
+            tags: infra.map(|i| i.tag().to_string()).into_iter().collect(),
+            stats: [("talks", live.to_string()),
+                    ("sent", if self.etw.bytes_on() { crate::utils::net::format_bytes(sent as f64) } else { "\u{2014}".into() }),
+                    ("programs", progs.len().to_string())],
+            facts: Vec::new(), why: Vec::new(), inspect: None, whole: None,
+            search: if ips.len() == 1 { ips[0].clone() } else if progs.len() == 1 { progs[0].to_string() } else { first.geo.country_name.clone() },
+            ips,
+        })
+    }
+
+    /// The card for one picked connection: its live record if it still runs,
+    /// else the log's memory of it. None when neither knows it.
+    fn map_pick_card_for(&self, p: &MapPick, place_n: usize) -> Option<MapCard> {
+        let live_of = |r: &ConnectionRecord| !matches!(r.state.as_str(), "CLOSED" | "TIME_WAIT");
+        let rec = if p.port > 0 {
+            self.records.iter().find(|r| r.key.remote_addr == p.ip && r.key.remote_port == p.port && r.pid == p.pid)
+        } else {
+            // Known only from the log when picked: it may be back.
+            self.records.iter().filter(|r| r.key.remote_addr == p.ip && r.process_name.eq_ignore_ascii_case(&p.process))
+                .max_by_key(|r| live_of(r))
+        };
+        let past = if rec.is_some() { None } else {
+            let to_ip = || self.conn_log.entries().iter().rev().filter(|e| e.remote_addr == p.ip);
+            to_ip().find(|e| p.port == 0 || (e.remote_port == p.port && e.pid == p.pid))
+                .or_else(|| to_ip().find(|e| e.process_name.eq_ignore_ascii_case(&p.process)))
+        };
+        if rec.is_none() && past.is_none() { return None; }
+        let geo = rec.map(|r| r.geo.clone()).or_else(|| past.and_then(|e| e.geo.clone()))
+            .unwrap_or_default();
+        let pid = rec.map_or(p.pid, |r| r.pid);
+        let service = match rec.and_then(|r| self.service_story(r)) {
+            Some(st) => Some(format!("{} \u{00B7} {}", st.title, st.publisher)),
+            None => self.table.services.get(&pid).map(|s| s.full.clone()),
+        };
+        Some(map_pick_card(p, rec, past, &geo, self.dns_cache.get(&p.ip).map(String::as_str), service.as_deref(),
+                           self.etw.bytes_on(), place_n))
+    }
+
+    /// The inspector, docked at the right of the MONITOR (and MAP), board C:
+    /// one conversation in plain words, the evidence that decided its verdict
+    /// with each fact's weight, the program and the other end, and what you
+    /// can do — every disabled action says why.
+    fn show_inspect_panel(&mut self, ctx: &egui::Context, inside: Option<&mut egui::Ui>) {
         let (ip, process) = match self.inspect_target.clone() {
             Some(t) => t,
             None => return,
         };
-        let geo = self.geo.lookup(&ip);
-        let conns: Vec<(String, u16, String)> = self.records.iter()
-            .filter(|r| r.key.remote_addr == ip)
-            .map(|r| (r.key.local_addr.clone(), r.key.remote_port, r.state.clone()))
-            .collect();
+        if !matches!(self.view, MainView::Monitor | MainView::Map) { return; }
+        self.inspect_anchor = None;
+        self.inspect_reposition = false;
+        // The conversation: this program's to this address if there is one,
+        // else anyone's; a live one before a closing one.
+        let live = |r: &ConnectionRecord| !matches!(r.state.as_str(), "CLOSED" | "TIME_WAIT");
+        let same_proc = |name: &str| process.is_empty() || name.eq_ignore_ascii_case(&process);
+        let rec = {
+            let to_ip = || self.records.iter().filter(|r| r.key.remote_addr == ip);
+            to_ip().filter(|r| same_proc(&r.process_name)).max_by_key(|r| live(r))
+                .or_else(|| to_ip().max_by_key(|r| live(r))).cloned()
+        };
+        // No record: the conversation has ended (or never ran this session).
+        // The log remembers the last one; never read "no worry" off its absence.
+        let past = if rec.is_some() { None } else {
+            // A real owner before Windows' parking place for closed connections.
+            let to_ip = || self.conn_log.entries().iter().rev().filter(|e| e.remote_addr == ip);
+            to_ip().find(|e| same_proc(&e.process_name) && !parked_owner(e))
+                .or_else(|| to_ip().find(|e| !parked_owner(e)))
+                .or_else(|| to_ip().next()).cloned()
+        };
+        // Who that past conversation was: never System Idle (pid 0).
+        let past_name = past.as_ref().and_then(|e| past_owner(self.conn_log.entries().iter(), e));
+        let geo = rec.as_ref().map(|r| r.geo.clone())
+            .or_else(|| past.as_ref().and_then(|e| e.geo.clone()))
+            .unwrap_or_else(|| self.geo.lookup(&ip));
+        let host = self.dns_cache.get(&ip).cloned();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+        let elevated = self.is_elevated;
+
+        let listed = self.tracker.threat_intel.as_deref().and_then(|t| if t.is_threat(&ip) { t.match_source(&ip).or(Some("a threat list".into())) } else { None });
+        let ip_blocked = self.ip_blocked_wide(&ip);
+        // When it ended (start + how long it ran), for a conversation no longer live.
+        let ended = past.as_ref().map(|e| e.timestamp + e.duration.max(0.0));
+        let mark = match &rec {
+            Some(r) => theme::classification_mark(r.classification, r.evidence.routine),
+            // Your marks and the lists as they stand now; else the verdict it had.
+            None => match self.tracker.classify(&ip, &process, past.as_ref().map_or(0, |e| e.remote_port)) {
+                c @ (Classification::Foe | Classification::Friend) => theme::classification_mark(c, false),
+                _ => past.as_ref().map_or(theme::Mark::Unknown, |e| theme::classification_mark(e.classification, false)),
+            },
+        };
+        // "high confidence · 3 signals agree": how sure, and how many facts
+        // point the verdict's way.
+        let conf = match &rec {
+            Some(r) if r.evidence.assessed && !r.evidence.factors.is_empty() => {
+                let against = matches!(mark, theme::Mark::Foe | theme::Mark::Unknown);
+                let agree = r.evidence.factors.iter().filter(|f| if against { f.weight < 0 } else { f.weight > 0 }).count();
+                let level = match r.evidence.confidence { c if c >= 70 => "high", c if c >= 40 => "medium", _ => "low" };
+                format!("{} confidence \u{00B7} {} signal{} agree{}", level, agree, if agree == 1 { "" } else { "s" }, if agree == 1 { "s" } else { "" })
+            }
+            Some(r) if !r.evidence.assessed => "gathering facts\u{2026}".to_string(),
+            Some(_) => "no evidence either way".to_string(),
+            // When it was last seen is under "the other end".
+            None => "not connected now".to_string(),
+        };
+        let prog = match (&rec, &past) {
+            (Some(r), _) => r.process_name.clone(),
+            (None, Some(_)) => past_name.clone().unwrap_or_default(),
+            (None, None) => process.clone(),
+        };
+        let org = geo.asn.split_once(' ').map(|(_, o)| o.trim().to_string()).unwrap_or_default();
+        let place = [geo.city.as_str(), geo.country_code.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(", ");
+        let shown_host = host.clone().filter(|h| !h.is_empty()).unwrap_or_else(|| ip.clone());
+        let plain = {
+            let who = if org.is_empty() { "a server".to_string() } else { org.clone() };
+            let whr = if geo.country_name.is_empty() { String::new() } else if geo.city.is_empty() { format!(" in {}", geo.country_name) }
+                      else { format!(" in {}, {}", geo.city, geo.country_name) };
+            let name = if prog.is_empty() { "A program" } else { prog.as_str() };
+            let mut t = match (rec.is_some(), mark) {
+                (false, _) if past.is_some() && past_name.is_none() =>
+                    format!("Nothing is talking to {}{} right now. The program behind the last conversation isn't known: it had already let go of it (it may have ended), so Windows held it, and it ended {}.",
+                            who, whr, ended.map(|t| day_words(t, now)).unwrap_or_default()),
+                (false, _) if past.is_some() => format!("{} isn't talking to {}{} right now \u{2014} the last conversation ended {}.",
+                                                        name, who, whr, ended.map(|t| day_words(t, now)).unwrap_or_default()),
+                (false, _) => format!("Nothing on this PC is talking to {}{} right now, and the connection log has no conversation with it.", who, whr),
+                (true, theme::Mark::Unknown) => unknown_plain_words(name, &who, &whr,
+                    rec.as_ref().map_or(false, |r| r.evidence.assessed && r.evidence.score <= crate::ui::connection_table::WORTH_A_LOOK_SCORE)),
+                _ => format!("{} is talking to {}{}.", name, who, whr),
+            };
+            if rec.is_none() {
+                if let Some(src) = &listed { t.push_str(&format!(" The address is on {}.", src)); }
+            }
+            if let Some(r) = &rec {
+                if !r.verdict_reason.is_empty() && mark != theme::Mark::Unknown {
+                    t.push(' '); t.push_str(r.verdict_reason.trim_end_matches('.')); t.push('.');
+                }
+                if r.inbound { t.push_str(" The other side opened this conversation."); }
+            }
+            t
+        };
+        let (worry, worry_col) = match mark {
+            theme::Mark::Foe if rec.is_none() && ip_blocked => ("Not connected now, and the address is blocked.", theme::SEV_HIGH),
+            theme::Mark::Foe if rec.is_none() => ("Not connected now. Block the address so nothing here can reach it again \u{2014} you can undo it.", theme::SEV_HIGH),
+            theme::Mark::Foe => ("Yes. Have a look now. Freezing it stops all its traffic and you can undo it.", theme::SEV_HIGH),
+            theme::Mark::Friend => ("No. You trusted this address or program.", theme::COLOR_FRIEND),
+            _ if rec.is_none() => ("No \u{2014} nothing is connected to it right now.", theme::COLOR_FRIEND),
+            theme::Mark::Routine => ("No \u{2014} this is information. Every fact on record explains it.", theme::COLOR_FRIEND),
+            // Not on any list, but the facts on record count against it: never a green "No".
+            _ if rec.as_ref().map_or(false, |r| r.evidence.assessed && r.evidence.score <= crate::ui::connection_table::WORTH_A_LOOK_SCORE) =>
+                (crate::ui::connection_table::WORTH_A_LOOK, theme::SEV_MEDIUM),
+            _ => ("No \u{2014} this is information.", theme::COLOR_FRIEND),
+        };
+        let blocked = rec.as_ref().map_or(false, |r| r.blocked);
+        let trusted = rec.as_ref().map_or(false, |r| self.tracker.program_trust(&r.process_name).is_some());
+        let named = rec.as_ref().map_or(false, |r| r.pid > 4 && !r.process_path.is_empty()
+            && !crate::core::process_resolver::is_placeholder_name(&r.process_name));
+        let sha = rec.as_ref().and_then(|r| self.exe_hash_cache.get(&r.process_path).cloned().flatten());
+        let back = self.inspect_return;
+        let mut go_back = false;
+        let checked = self.tracker.blocklist_entries();
+        let lookups_on = self.dns.is_enabled();
+        let trust_since = rec.as_ref().and_then(|r| self.tracker.program_trust(&r.process_name)).map(|t| t.at);
+        let svc_story = rec.as_ref().and_then(|r| self.service_story(r));
+        // How the program was started (Windows refuses other accounts'
+        // processes without Administrator: then nothing is shown).
+        if let Some(pid) = rec.as_ref().map(|r| r.pid).filter(|&p| p > 4) {
+            if self.inspect_proc.as_ref().map_or(true, |(p, _, _)| *p != pid) {
+                self.inspect_proc = Some((pid, crate::core::process_resolver::command_line(pid), ProcessResolver::process_start_unix(pid)));
+            }
+        }
+        let proc_cmd = self.inspect_proc.as_ref().filter(|(p, _, _)| rec.as_ref().map_or(false, |r| r.pid == *p))
+            .map(|(_, c, t)| (c.clone(), *t));
+        let claims = rec.as_ref().and_then(|r| self.version_cache.get(&r.process_path)).and_then(|v| v.words());
 
         let mut close = false;
         let mut action: Option<TableAction> = None;
-        // Placement: next to the target the user clicked (map cluster, graph
-        // node, or the mouse for table/log rows), once per open. This used to be
-        // `.anchor(RIGHT_TOP, …)`, which pinned EVERY inspect window to the
-        // top-right corner and also made it impossible to drag.
-        let mut win = egui::Window::new(format!("\u{1F50D} INSPECT: {}", ip))
-            .id(egui::Id::new("inspect_panel"))
-            .collapsible(false)
+        let foe_head = mark == theme::Mark::Foe;
+        let panel = egui::SidePanel::right("inspector")
+            .exact_width(400.0)
             .resizable(false)
-            .constrain(true); // keep fully on-screen near window edges
-        if self.inspect_reposition {
-            self.inspect_reposition = false;
-            let target = self.inspect_anchor.take()
-                .or_else(|| ctx.input(|i| i.pointer.latest_pos()))
-                .unwrap_or_else(|| ctx.screen_rect().center());
-            // Just right of / level with the target, so the marker stays visible.
-            win = win.current_pos(target + egui::vec2(18.0, -24.0));
-        }
-        win
-            .frame(egui::Frame::window(&ctx.style())
-                .fill(egui::Color32::from_rgb(12, 13, 10))
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(70, 62, 40)))
-                .inner_margin(egui::Margin::same(12.0)))
-            .show(ctx, |ui| {
-                ui.set_min_width(280.0);
-                if !process.is_empty() {
-                    ui.label(egui::RichText::new(format!("Process : {}", process))
-                        .monospace().size(10.0).color(theme::COLOR_TEXT));
+            .show_separator_line(false)
+            .frame(egui::Frame::none().fill(theme::COLOR_BG));
+        let body = |ui: &mut egui::Ui| {
+                let full = ui.max_rect();
+                ui.spacing_mut().item_spacing.y = 0.0;
+                // A FOE's head fades down from red (board C).
+                if foe_head {
+                    let head_rect = egui::Rect::from_min_size(full.min, egui::vec2(full.width(), 92.0));
+                    let mut mesh = egui::Mesh::default();
+                    let top = egui::Color32::from_rgb(41, 11, 9);
+                    let base = theme::COLOR_BG;
+                    mesh.colored_vertex(head_rect.left_top(), top);
+                    mesh.colored_vertex(head_rect.right_top(), top);
+                    mesh.colored_vertex(head_rect.right_bottom(), base);
+                    mesh.colored_vertex(head_rect.left_bottom(), base);
+                    mesh.add_triangle(0, 1, 2);
+                    mesh.add_triangle(0, 2, 3);
+                    ui.painter().add(egui::Shape::mesh(mesh));
                 }
-                let flag_cc = geo.country_code.as_str();
-                ui.label(egui::RichText::new(format!("Country : {} {}", flag_cc, geo.country_name))
-                    .monospace().size(10.0).color(theme::COLOR_TEXT_DIM));
-                if !geo.city.is_empty() {
-                    ui.label(egui::RichText::new(format!("City    : {}", geo.city))
-                        .monospace().size(10.0).color(theme::COLOR_TEXT_DIM));
-                }
-                if !geo.asn.is_empty() {
-                    ui.label(egui::RichText::new(format!("ASN     : {}", geo.asn))
-                        .monospace().size(10.0).color(theme::COLOR_TEXT_DIM));
-                }
-                ui.separator();
-                ui.label(egui::RichText::new(format!("Live connections: {}", conns.len()))
-                    .monospace().size(9.5).color(theme::P_PHOSPHOR));
-                for (local, rport, state) in conns.iter().take(12) {
-                    ui.label(egui::RichText::new(format!("  {} \u{2192} :{}  [{}]", local, rport, state))
-                        .monospace().size(9.0).color(theme::COLOR_TEXT_DIM));
-                }
-                ui.add_space(8.0);
-                // Routed through the same TableActions as every other menu: the
-                // buttons used to call only `reclassify_ip`, which recoloured the
-                // rows but never persisted the mark (lost on restart) or alerted.
-                ui.horizontal(|ui| {
-                    if ui.button(egui::RichText::new("MARK FRIEND").monospace().size(9.0)
-                        .color(theme::COLOR_FRIEND)).clicked() {
-                        action = Some(TableAction::MarkFriend(ip.clone()));
+                let inner_w = (full.width() - 28.0).max(200.0);
+                egui::Frame::none().inner_margin(egui::Margin { left: 14.0, right: 14.0, top: 10.0, bottom: 10.0 }).show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    if let Some(v) = back {
+                        let to = match v { MainView::Actions => "the Action Center", MainView::Dashboard => "the Dashboard",
+                                           MainView::Guide => "the Guide", other => other.label() };
+                        if theme::button(ui, theme::Btn::Quiet, &format!("\u{2039} Back to {}", to), true, true)
+                            .on_hover_text("Close the inspector and go back to where you opened it").clicked() { go_back = true; }
                     }
-                    if ui.button(egui::RichText::new("MARK FOE").monospace().size(9.0)
-                        .color(theme::COLOR_FOE)).clicked() {
-                        action = Some(TableAction::MarkFoe(ip.clone()));
-                    }
-                    if ui.button(egui::RichText::new("BLOCK").monospace().size(9.0)
-                        .color(egui::Color32::from_rgb(230, 120, 90))).clicked() {
-                        action = Some(TableAction::BlockIP(ip.clone()));
-                    }
-                    if ui.button(egui::RichText::new("COPY IP").monospace().size(9.0)).clicked() {
-                        action = Some(TableAction::CopyIP(ip.clone()));
-                    }
-                    if ui.button(egui::RichText::new("CLOSE").monospace().size(9.0)).clicked() {
-                        close = true;
-                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        theme::pill(ui, mark, None);
+                        ui.label(theme::lbl(&conf)).on_hover_text("How many independent facts back the verdict, and how strongly.");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::icon_button(ui, 24.0, true, |p, r, c| {
+                                let r = egui::Rect::from_center_size(r.center(), egui::vec2(8.0, 8.0));
+                                let s = egui::Stroke::new(1.4_f32, c);
+                                p.line_segment([r.left_top(), r.right_bottom()], s);
+                                p.line_segment([r.right_top(), r.left_bottom()], s);
+                            }).on_hover_text("Close the inspector (Esc)").clicked() { close = true; }
+                        });
+                    });
+                    let mut job = egui::text::LayoutJob::default();
+                    let tf = |c: egui::Color32, strong: bool| egui::TextFormat {
+                        font_id: if strong { theme::strong(theme::FS_LG) } else { theme::mono(theme::FS_LG) }, color: c, ..Default::default() };
+                    job.append(if !prog.is_empty() { prog.as_str() } else if past.is_some() { "(program not known)" } else { "?" },
+                               0.0, tf(theme::COLOR_TEXT, true));
+                    job.append(" \u{2192} ", 0.0, tf(theme::COLOR_TEXT_DIM, false));
+                    job.append(&shown_host, 0.0, tf(theme::COLOR_TEXT, true));
+                    job.wrap.max_width = inner_w;
+                    ui.label(job);
+                    let port = rec.as_ref().map(|r| r.key.remote_port).or_else(|| past.as_ref().map(|e| e.remote_port)).unwrap_or(0);
+                    let port = if port == 0 { "\u{2014}".to_string() } else { port.to_string() };
+                    ui.label(egui::RichText::new(format!("{} \u{00B7} port {} \u{00B7} {}", ip, port, if place.is_empty() { "\u{2014}" } else { place.as_str() }))
+                        .font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_DIM));
                 });
-            });
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && ctx.memory(|m| m.focused().is_none()) {
+                let hr = ui.cursor().top();
+                ui.painter().hline(full.x_range(), hr, egui::Stroke::new(1.0_f32, theme::COLOR_HAIR));
+                ui.painter().vline(full.left() + 0.5, full.y_range(), egui::Stroke::new(1.0_f32, theme::COLOR_HAIR));
+
+                // Footer first (bottom-up), so the body scrolls between.
+                egui::TopBottomPanel::bottom("inspector_actions")
+                    .show_separator_line(false)
+                    .frame(egui::Frame::none().fill(theme::COLOR_BG).inner_margin(egui::Margin { left: 14.0, right: 14.0, top: 8.0, bottom: 8.0 }))
+                    .show_inside(ui, |ui| {
+                        let r = ui.max_rect();
+                        ui.painter().hline(r.x_range().expand(14.0), r.top() - 8.0 + 0.5, egui::Stroke::new(1.0_f32, theme::COLOR_HAIR));
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                        let need = "Needs Administrator \u{2014} restart as admin to use it.";
+                        let explain_id = match mark { theme::Mark::Foe => "foe", theme::Mark::Routine => "routine",
+                                                      theme::Mark::Friend => "friend", _ => "unknown" };
+                        ui.horizontal_wrapped(|ui| {
+                            // The one recommended action: freeze a FOE, else explain.
+                            match &rec {
+                                Some(r) if foe_head && named && !is_protected_process(&r.process_name) => {
+                                    if theme::button(ui, theme::Btn::DangerPrimary, &format!("Freeze {}", r.process_name), false, true)
+                                        .on_hover_text("Pause the program and cut it off the network. Undoable: thaw it any time (or it thaws itself).").clicked() {
+                                        action = Some(TableAction::Freeze(r.pid, r.process_name.clone(), r.process_path.clone()));
+                                    }
+                                }
+                                _ => {
+                                    if theme::button(ui, theme::Btn::Primary, "Explain", false, true).on_hover_text("What this verdict means, in the Field Guide").clicked() {
+                                        action = Some(TableAction::Explain(explain_id));
+                                    }
+                                }
+                            }
+                            // Block address ▾: this address, or the whole program.
+                            let b = theme::button(ui, theme::Btn::Danger, "Block address \u{25BE}", false, true);
+                            let pop = egui::Id::new("insp_block_menu");
+                            if b.clicked() { ui.memory_mut(|m| m.toggle_popup(pop)); }
+                            egui::popup::popup_below_widget(ui, pop, &b, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                                ui.set_width(300.0);
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                theme::menu_title(ui, &ip);
+                                if blocked {
+                                    if theme::menu_item(ui, "\u{2298}", &format!("Unblock {}", ip), if elevated { "" } else { "needs admin" }, false, elevated)
+                                        .on_disabled_hover_text(need).clicked() { action = Some(TableAction::UnblockIP(ip.clone())); }
+                                } else if theme::menu_item(ui, "\u{2298}", &format!("Block {}\u{2026}", ip), if elevated { "B" } else { "needs admin" }, true, elevated)
+                                    .on_hover_text("No program on this PC can reach it, or be reached by it. Asks first.")
+                                    .on_disabled_hover_text(need).clicked() { action = Some(TableAction::AskBlock(ip.clone())); }
+                                if let Some(r) = rec.as_ref().filter(|_| named) {
+                                    if theme::menu_item(ui, "\u{2298}", &format!("Block every connection from {}\u{2026}", r.process_name),
+                                        if elevated { "" } else { "needs admin" }, true, elevated && !is_protected_process(&r.process_name))
+                                        .on_hover_text("Blocks the program's file: it can't reach anything, in or out. Asks first.")
+                                        .on_disabled_hover_text(if elevated { "Windows needs this program to run." } else { need })
+                                        .clicked() { action = Some(TableAction::AskBlockProgram(r.process_name.clone())); }
+                                }
+                            });
+                            if let Some(r) = &rec {
+                                let k = theme::button(ui, theme::Btn::Secondary, "Kick", false, elevated);
+                                if elevated {
+                                    if k.on_hover_text("Cut this one connection now (the program may reconnect).").clicked() {
+                                        action = Some(TableAction::KickConnection(r.key.clone()));
+                                    }
+                                } else { k.on_hover_text("Kick needs Administrator \u{2014} restart as admin to use it"); }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let t = theme::button(ui, theme::Btn::Quiet, if trusted { "Stop trusting program" } else { "Trust program" }, true, named);
+                            if named {
+                                if t.on_hover_text("Its connections read FRIEND while its file and signer stay the same. Undoable.").clicked() {
+                                    if let Some(r) = &rec { action = Some(TableAction::ToggleTrust(r.process_name.clone())); }
+                                }
+                            } else { t.on_hover_text("Windows didn't name this program, so there is nothing to trust."); }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if theme::icon_button(ui, 24.0, true, |p, r, c| {
+                                    let s = egui::Stroke::new(1.5_f32, c);
+                                    for k in 0..3 { let y = r.top() + 1.5 + k as f32 * 4.5; p.hline(r.left()..=r.right() - if k == 2 { 4.0 } else { 0.0 }, y, s); }
+                                }).on_hover_text("Show in log").clicked() { action = Some(TableAction::FindInLog(ip.clone())); }
+                                if theme::icon_button(ui, 24.0, true, |p, r, c| {
+                                    let s = egui::Stroke::new(1.4_f32, c);
+                                    p.rect_stroke(egui::Rect::from_min_max(r.center() - egui::vec2(1.5, 1.5), r.right_bottom()), 1.0, s);
+                                    p.rect_stroke(egui::Rect::from_min_max(r.left_top(), r.center() + egui::vec2(1.5, 1.5)), 1.0, s);
+                                }).on_hover_text("Copy address").clicked() { action = Some(TableAction::CopyIP(ip.clone())); }
+                                let path = rec.as_ref().map(|r| r.process_path.clone()).unwrap_or_default();
+                                if theme::icon_button(ui, 24.0, !path.is_empty(), |p, r, c| {
+                                    let s = egui::Stroke::new(1.4_f32, c);
+                                    let pts = vec![egui::pos2(r.left(), r.top() + 2.0), egui::pos2(r.left() + 4.5, r.top() + 2.0),
+                                                   egui::pos2(r.left() + 6.0, r.top() + 4.0), egui::pos2(r.right(), r.top() + 4.0),
+                                                   egui::pos2(r.right(), r.bottom()), egui::pos2(r.left(), r.bottom())];
+                                    p.add(egui::Shape::closed_line(pts, s));
+                                }).on_hover_text(if path.is_empty() { "No file to show (Windows didn't give its path)" } else { "Open file location" }).clicked() {
+                                    action = Some(TableAction::OpenFile(path));
+                                }
+                                if theme::icon_button(ui, 24.0, true, |p, r, c| {
+                                    p.circle_stroke(r.center(), r.width() / 2.0, egui::Stroke::new(1.4_f32, c));
+                                    p.text(r.center(), egui::Align2::CENTER_CENTER, "?", theme::strong(11.0), c);
+                                }).on_hover_text("Explain this verdict").clicked() {
+                                    action = Some(TableAction::Explain(explain_id));
+                                }
+                            });
+                        });
+                        ui.label(egui::RichText::new("Blocks and trust changes are logged in History and can be undone. A kick can't.")
+                            .font(theme::mono(theme::FS_XS)).color(theme::COLOR_TEXT_DIM));
+                    });
+
+                let mut body = egui::ScrollArea::vertical().id_source("inspector_body").auto_shrink([false, false]);
+                if let Some(px) = self.preview_insp_scroll { body = body.vertical_scroll_offset(px); }
+                body.show(ui, |ui| {
+                    egui::Frame::none().inner_margin(egui::Margin { left: 14.0, right: 14.0, top: 10.0, bottom: 12.0 }).show(ui, |ui| {
+                        ui.set_width(inner_w - 10.0);
+                        let inner_w = inner_w - 10.0;
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        ui.label(theme::lbl("in plain words"));
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(&plain, 0.0, egui::TextFormat { font_id: theme::mono(theme::FS_MD), color: theme::COLOR_TEXT,
+                            line_height: Some(19.0), ..Default::default() });
+                        job.wrap.max_width = inner_w;
+                        ui.label(job);
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append("Should I worry? ", 0.0, egui::TextFormat { font_id: theme::strong(theme::FS_MD), color: worry_col, ..Default::default() });
+                        job.append(worry, 0.0, egui::TextFormat { font_id: theme::mono(theme::FS_MD), color: worry_col, ..Default::default() });
+                        job.wrap.max_width = inner_w;
+                        ui.label(job);
+                        ui.add_space(10.0);
+
+                        // Evidence, each fact with its weight.
+                        if let Some(r) = &rec {
+                            dash_head(ui, "evidence", Some("weight"));
+                            ui.add_space(2.0);
+                            let maxw = r.evidence.factors.iter().map(|f| f.weight.unsigned_abs()).max().unwrap_or(1).max(1) as f32;
+                            if r.evidence.factors.is_empty() {
+                                ui.label(egui::RichText::new(if r.evidence.assessed { "No facts on record yet." } else { "Still gathering facts (signature, lookups)\u{2026}" })
+                                    .font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_DIM));
+                            }
+                            for f in r.evidence.factors.iter().take(8) {
+                                let col = if f.weight > 0 { theme::EVIDENCE_POS } else if f.weight < 0 { theme::EVIDENCE_NEG } else { theme::COLOR_TEXT_DIM };
+                                let sign = if f.weight > 0 { "+" } else if f.weight < 0 { "\u{2212}" } else { "\u{00B7}" };
+                                let text_w = inner_w - 24.0 - 64.0 - 10.0;
+                                let mut job = egui::text::LayoutJob::single_section(f.text.clone(),
+                                    egui::TextFormat { font_id: theme::mono(theme::FS_SM), color: theme::COLOR_TEXT_2, ..Default::default() });
+                                job.wrap.max_width = text_w;
+                                let g = ui.painter().layout_job(job);
+                                let h = g.size().y.max(16.0) + 8.0;
+                                let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
+                                let p = ui.painter();
+                                p.text(egui::pos2(row.left() + 7.0, row.center().y), egui::Align2::CENTER_CENTER, sign, theme::strong(theme::FS_SM + 1.0), col);
+                                p.galley(egui::pos2(row.left() + 24.0, row.center().y - g.size().y / 2.0), g, theme::COLOR_TEXT_2);
+                                let bw = 64.0 * f.weight.unsigned_abs() as f32 / maxw;
+                                p.rect_filled(egui::Rect::from_min_size(egui::pos2(row.right() - bw, row.center().y - 3.0), egui::vec2(bw, 6.0)), 0.0, col);
+                            }
+                            ui.add_space(18.0);
+
+                            // The program.
+                            dash_head(ui, "the program", None);
+                            ui.add_space(2.0);
+                            insp_kv(ui, "Path", if r.process_path.is_empty() { "\u{2014} (Windows didn't give it)" } else { &r.process_path });
+                            insp_kv(ui, "PID \u{00B7} parent", &format!("{} \u{00B7} {}", r.pid, if r.parent_process_name.is_empty() { "\u{2014}" } else { &r.parent_process_name }));
+                            insp_kv(ui, "Signer", &if r.sig_pending { "checking\u{2026}".to_string() }
+                                else if r.signed { if r.signer.is_empty() { "a valid signature".into() } else { r.signer.clone() } }
+                                else if r.process_path.is_empty() || r.pid <= 4 { "\u{2014}".into() } else { "none".into() });
+                            if let Some(c) = &claims { insp_kv(ui, "Says it is", &format!("{} (the file's own words, not verified)", c)); }
+                            if let Some((cmd, started)) = &proc_cmd {
+                                if let Some(t) = started { insp_kv(ui, "Started", &day_words(*t, now)); }
+                                if let Some(cmd) = cmd.as_deref().filter(|c| !c.is_empty()) {
+                                    // Long ones (some carry whole settings) are cut; the case file keeps a redacted copy.
+                                    const MAX: usize = 600;
+                                    let n = cmd.chars().count();
+                                    let shown = if n > MAX { format!("{}\u{2026} ({} more characters)", cmd.chars().take(MAX).collect::<String>(), n - MAX) } else { cmd.to_string() };
+                                    insp_kv(ui, "Command", &shown);
+                                }
+                            }
+                            if let Some(h) = &sha { insp_kv(ui, "SHA-256", &format!("{}\u{2026}", &h[..h.len().min(12)])); }
+                            if let Some(at) = trust_since {
+                                insp_kv(ui, "Trusted", &format!("since {} \u{00B7} while this file and signer stay", day_words(at, now)));
+                            }
+                            ui.add_space(18.0);
+                        }
+
+                        // The Windows service that owns this socket: svchost's
+                        // real job, and who wrote that code.
+                        if let Some(st) = &svc_story {
+                            dash_head(ui, "windows service", None);
+                            ui.add_space(2.0);
+                            insp_kv(ui, "Service", &st.title);
+                            if !st.description.is_empty() {
+                                ui.add(egui::Label::new(egui::RichText::new(&st.description).font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_2)).wrap());
+                            }
+                            for (k, v) in &st.facts { insp_kv(ui, k, v); }
+                            ui.add_space(18.0);
+                        }
+
+                        // The other end.
+                        dash_head(ui, "the other end", None);
+                        ui.add_space(2.0);
+                        let kind = crate::core::infra::classify(&geo.asn).map(|t| match t {
+                            crate::core::infra::Infra::Cdn => "CDN".to_string(), crate::core::infra::Infra::Cloud => "Cloud".to_string(),
+                            crate::core::infra::Infra::Hosting => "Hosting".to_string(), other => other.tag().to_string() });
+                        insp_kv(ui, "Owner", &match (geo.asn.is_empty(), kind) {
+                            (true, _) => "\u{2014}".to_string(),
+                            (false, Some(k)) => format!("{} \u{00B7} {}", geo.asn, k),
+                            (false, None) => geo.asn.clone(),
+                        });
+                        insp_kv(ui, "Name", &match host.as_deref() {
+                            Some("") => "(no name)".to_string(),
+                            Some(h) => h.to_string(),
+                            None if lookups_on => "\u{2014} (asking your DNS server\u{2026})".to_string(),
+                            None => "\u{2014} (hostname lookups are off)".to_string(),
+                        });
+                        if let Some(r) = &rec {
+                            insp_kv(ui, "First seen", &day_words(r.first_seen, now));
+                            if r.tx_bytes + r.rx_bytes > 0 {
+                                insp_kv(ui, "Sent \u{00B7} got", &format!("{} \u{00B7} {}", crate::utils::net::format_bytes(r.tx_bytes as f64), crate::utils::net::format_bytes(r.rx_bytes as f64)));
+                            }
+                        } else if let (Some(e), Some(t)) = (&past, ended) {
+                            insp_kv(ui, "Last seen", &format!("{} \u{00B7} {} \u{00B7} port {}", day_words(t, now),
+                                past_name.as_deref().unwrap_or("program not known (it had let go)"), e.remote_port));
+                        }
+                        insp_kv(ui, "Threat lists", &match &listed {
+                            Some(src) => format!("LISTED on {}", src),
+                            None if checked > 0 => format!("not listed ({} checked)", group_digits(checked as u64)),
+                            None => "no threat lists loaded".to_string(),
+                        });
+                    });
+                });
+            };
+        match inside {
+            Some(ui) => { panel.show_inside(ui, body); }
+            None => { panel.show(ctx, body); }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && ctx.memory(|m| m.focused().is_none()) && !self.palette.is_open()
+            && self.block_confirm.is_none() {
             close = true;
         }
         if let Some(a) = action { self.table.pending_actions.push(a); }
-        if close { self.inspect_target = None; }
+        if go_back {
+            if let Some(v) = self.inspect_return.take() { self.view = v; }
+            close = true;
+        }
+        if close { self.inspect_target = None; self.inspect_return = None; }
+    }
+
+    // ── States (board G): every state says what it knows ───────────
+
+    /// Detectors running right now: every kind, less those whose sensor is off.
+    fn detectors_running(&self) -> usize {
+        crate::core::signal::detectors_running(self.etw.dns_on(), self.etw.bytes_on(), self.etw.ghost_on(), self.file_mon.is_available(), self.kernel.is_available())
+    }
+
+    /// An empty filter (board G): why it's empty, what it was checked against,
+    /// and the way back to everything.
+    fn show_empty_filter(&mut self, ui: &mut egui::Ui, area: egui::Rect, head: &str, why: &str) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+        let calm = head.starts_with('\u{25CF}');
+        let total = match (&self.replay_rows, &self.monitor_hold) {
+            (Some((_, _, rows)), _) => rows.len(),
+            (None, Some(held)) => held.len(),
+            (None, None) => self.records.len(),
+        };
+        let bx = egui::Rect::from_min_size(area.min + egui::vec2(22.0, 52.0),
+            egui::vec2((area.width() - 44.0).max(200.0), (area.height() - 90.0).clamp(220.0, 420.0)));
+        let p = ui.painter();
+        // A faint ruled ground inside a dashed frame.
+        let mut y = bx.top() + 11.0;
+        while y < bx.bottom() { p.hline(bx.x_range(), y, egui::Stroke::new(1.0_f32, theme::P_PHOSPHOR.gamma_multiply(0.035))); y += 11.0; }
+        let st = egui::Stroke::new(1.0_f32, theme::COLOR_HAIR_2);
+        for (a, b) in [(bx.left_top(), bx.right_top()), (bx.left_bottom(), bx.right_bottom()), (bx.left_top(), bx.left_bottom()), (bx.right_top(), bx.right_bottom())] {
+            p.add(egui::Shape::dashed_line(&[a, b], st, 4.0, 3.0));
+        }
+        let checked = self.sniffer.last_poll().map(|t| (now - t).max(0.0)).unwrap_or(0.0);
+        let entries = self.tracker.blocklist_entries();
+        let replayed = self.replay_at.map(|t| {
+            use chrono::TimeZone;
+            chrono::Local.timestamp_opt(t as i64, 0).single().map(|d| d.format("%a %H:%M:%S").to_string()).unwrap_or_default()
+        });
+        let (sub, button) = empty_view_words(replayed.as_deref(), total, checked, entries, self.detectors_running());
+        let mut show_all = false;
+        ui.allocate_ui_at_rect(bx.shrink(20.0), |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(((bx.height() - 40.0) / 2.0 - 80.0).max(0.0));
+                ui.spacing_mut().item_spacing.y = 10.0;
+                let g = theme::spaced(ui.painter(), head, theme::display(44.0), if calm { theme::COLOR_FRIEND } else { theme::COLOR_TEXT_2 }, 1.0);
+                let (r, _) = ui.allocate_exact_size(g.size(), egui::Sense::hover());
+                ui.painter().galley(r.min, g, theme::COLOR_TEXT);
+                let mut job = egui::text::LayoutJob::single_section(why.to_string(), egui::TextFormat {
+                    font_id: theme::mono(13.5), color: theme::COLOR_TEXT, line_height: Some(21.6), ..Default::default() });
+                job.wrap.max_width = 460.0;
+                job.halign = egui::Align::Center;
+                ui.label(job);
+                ui.label(egui::RichText::new(&sub).font(theme::mono(11.5)).color(theme::COLOR_TEXT_DIM));
+                if let Some(label) = &button {
+                    if theme::button(ui, theme::Btn::Secondary, label, true, true).clicked() { show_all = true; }
+                }
+            });
+        });
+        if show_all { self.table.filter = FilterMode::All; self.table.search.clear(); }
+    }
+
+    /// First run (board G): what is ready, what is still learning, and what
+    /// is off — at the top of the dashboard for the first minutes.
+    fn waking_up(&mut self, ui: &mut egui::Ui, w: f32) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+        let etw = self.etw.bytes_on();
+        let etw_dns = self.etw.dns_on();
+        let entries = self.tracker.blocklist_entries();
+        let age = self.tracker.threat_intel.as_deref().and_then(|t| t.oldest_file_age_days());
+        let learning = self.dns_prov.warming_left(now);
+        let geo = self.geo.city_info().map(|i| i.name());
+        // (mark, colour, name, line, state word, action)
+        enum Act { None, Admin, Places }
+        let rows: Vec<(&str, egui::Color32, String, String, String, Act)> = vec![
+            if etw { ("\u{2713}", theme::EVIDENCE_POS, "Kernel events".into(), "Bytes per connection and every name lookup, per program.".into(), "live".into(), Act::None) }
+            else { ("!", theme::SEV_MEDIUM, "Kernel events".into(), "Off \u{2014} new connections are found by polling every half second.".into(), "off".into(), Act::None) },
+            if entries > 0 { ("\u{2713}", theme::EVIDENCE_POS, format!("Threat lists \u{00B7} {} entries", group_digits(entries as u64)),
+                "Loaded from this PC. Nothing was downloaded.".into(), age.map(|d| format!("{:.0} d old", d)).unwrap_or_default(), Act::None) }
+            else { ("\u{25CB}", theme::COLOR_TEXT_DIM, "Threat lists".into(), "None loaded yet \u{2014} Update the threat lists (Ctrl K) when you're ready.".into(), "none".into(), Act::None) },
+            match learning {
+                Some(l) => ("\u{25CC}", theme::COLOR_UNKNOWN, "Learning your network".into(),
+                    "Until this finishes, the name-lookup checks stay off so they can't cry wolf.".into(), format!("{} min left", (l / 60.0).ceil().max(1.0) as u64), Act::None),
+                None if etw_dns => ("\u{2713}", theme::EVIDENCE_POS, "Learning your network".into(), "Name-lookup checks are on.".into(), "done".into(), Act::None),
+                None => ("\u{25CB}", theme::COLOR_TEXT_DIM, "Learning your network".into(), "Needs kernel events.".into(), "off".into(), Act::None),
+            },
+            if self.is_elevated { ("\u{2713}", theme::EVIDENCE_POS, "Administrator".into(), "Block, kick and network jails are on.".into(), "on".into(), Act::None) }
+            else { ("!", theme::SEV_MEDIUM, "Administrator".into(), "Watching only: block and kick are off.".into(), String::new(), Act::Admin) },
+            match &geo {
+                Some(n) => ("\u{2713}", theme::EVIDENCE_POS, "Places database".into(), format!("{} \u{00B7} on this machine.", n), "ready".into(), Act::None),
+                None => ("\u{25CB}", theme::COLOR_TEXT_DIM, "Places database".into(), "Not installed \u{2014} the map can show arcs but no countries.".into(), String::new(), Act::Places),
+            },
+        ];
+        let ready = rows.iter().filter(|r| r.0 == "\u{2713}").count();
+        let mut go_admin = false;
+        let mut go_tools = false;
+        let mascot = self.title_bar.mascot();
+        theme::panel_with(ui, theme::panel_frame().inner_margin(egui::Margin::same(22.0)), theme::P_PHOSPHOR, |ui| {
+            ui.set_width(w - 46.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 22.0;
+                let lw = w - 46.0 - 170.0 - 22.0;
+                ui.vertical(|ui| {
+                    ui.set_width(lw);
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    ui.label(theme::lbl("first run \u{00B7} waking up"));
+                    let g = theme::spaced(ui.painter(), "WAKING UP", theme::display(40.0), theme::COLOR_GOLD_BRIGHT, 1.2);
+                    let (r, _) = ui.allocate_exact_size(g.size() + egui::vec2(20.0, 0.0), egui::Sense::hover());
+                    ui.painter().galley_with_override_text_color(r.min - egui::vec2(1.0, 0.0), g.clone(), theme::P_FRINGE_RED);
+                    ui.painter().galley_with_override_text_color(r.min + egui::vec2(1.0, 0.0), g.clone(), theme::P_FRINGE_CYAN);
+                    let gw = g.size().x;
+                    ui.painter().galley(r.min, g, theme::COLOR_GOLD_BRIGHT);
+                    // The block caret (still: nothing animates while idle).
+                    ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(r.left() + gw + 6.0, r.top() + 8.0), egui::vec2(14.0, r.height() - 14.0)), 0.0, theme::COLOR_GOLD_BRIGHT);
+                    let (bar, _) = ui.allocate_exact_size(egui::vec2(lw, 3.0), egui::Sense::hover());
+                    theme::paint_evidence_bar(ui.painter(), bar, ready as f32 / rows.len() as f32, theme::COLOR_GOLD_BRIGHT);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let n = rows.len();
+                    for (i, (mark, col, name, line, state, act)) in rows.iter().enumerate() {
+                        let (row, _) = ui.allocate_exact_size(egui::vec2(lw, 46.0), egui::Sense::hover());
+                        let p = ui.painter();
+                        p.text(egui::pos2(row.left() + 6.0, row.top() + 14.0), egui::Align2::CENTER_CENTER, *mark, theme::strong(14.0), *col);
+                        p.text(egui::pos2(row.left() + 24.0, row.top() + 14.0), egui::Align2::LEFT_CENTER, name, theme::mono(12.5), theme::COLOR_TEXT);
+                        let lg = crate::ui::grid::elided(p, line, theme::COLOR_TEXT_DIM, 11.5, lw - 24.0 - 140.0);
+                        p.galley(egui::pos2(row.left() + 24.0, row.top() + 24.0), lg, theme::COLOR_TEXT_DIM);
+                        if i + 1 < n { p.hline(row.x_range(), row.bottom() - 0.5, egui::Stroke::new(1.0_f32, theme::P_PHOSPHOR.gamma_multiply(0.1))); }
+                        match act {
+                            Act::None => {
+                                let sg = theme::spaced(p, &state.to_uppercase(), theme::strong(theme::FS_XS), *col, 1.4);
+                                p.galley(egui::pos2(row.right() - sg.size().x, row.center().y - sg.size().y / 2.0), sg, *col);
+                            }
+                            Act::Admin | Act::Places => {
+                                let br = egui::Rect::from_min_max(egui::pos2(row.right() - 160.0, row.top()), row.max);
+                                let label = if matches!(act, Act::Admin) { "Restart as admin" } else { "Install\u{2026}" };
+                                let kind = if matches!(act, Act::Admin) { theme::Btn::Primary } else { theme::Btn::Secondary };
+                                let clicked = ui.allocate_ui_at_rect(br, |ui| ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| theme::button(ui, kind, label, true, true).clicked()).inner).inner;
+                                if clicked { if matches!(act, Act::Admin) { go_admin = true; } else { go_tools = true; } }
+                            }
+                        }
+                    }
+                });
+                // The mascot, fading out at the foot (board G).
+                if let Some(t) = mascot {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(170.0, 255.0), egui::Sense::hover());
+                    let p = ui.painter();
+                    p.image(t, r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::from_rgb(230, 200, 150));
+                    let fade = egui::Rect::from_min_max(egui::pos2(r.left(), r.top() + r.height() * 0.7), r.max);
+                    let mut mesh = egui::Mesh::default();
+                    let clear = egui::Color32::TRANSPARENT;
+                    mesh.colored_vertex(fade.left_top(), clear);
+                    mesh.colored_vertex(fade.right_top(), clear);
+                    mesh.colored_vertex(fade.right_bottom(), theme::COLOR_PANEL);
+                    mesh.colored_vertex(fade.left_bottom(), theme::COLOR_PANEL);
+                    mesh.add_triangle(0, 1, 2);
+                    mesh.add_triangle(0, 2, 3);
+                    p.add(egui::Shape::mesh(mesh));
+                }
+            });
+        });
+        if go_admin { self.pending_elevate = true; }
+        if go_tools { self.view = MainView::Actions; self.action_view.show_tools_tab(); }
+    }
+
+    /// Limited (board G): what still works without Administrator, what is
+    /// off until then — under the top bar's Limited chip.
+    fn show_limited_panel(&mut self, ctx: &egui::Context) {
+        let Some(at) = self.limited_open else { return };
+        let unnamed: std::collections::HashSet<&str> = self.records.iter()
+            .filter(|r| crate::core::process_resolver::is_placeholder_name(&r.process_name)).map(|r| r.process_name.as_str()).collect();
+        let mut close = false;
+        let mut restart = false;
+        let resp = egui::Area::new(egui::Id::new("limited_panel")).order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2((at.x - 520.0).max(8.0), at.y + 6.0)).show(ctx, |ui| {
+            let fr = theme::panel_frame().inner_margin(egui::Margin::same(0.0))
+                .shadow(egui::epaint::Shadow { offset: egui::vec2(0.0, 18.0), blur: 50.0, spread: 0.0, color: egui::Color32::from_black_alpha(180) });
+            theme::panel_with(ui, fr, theme::SEV_MEDIUM, |ui| {
+                ui.set_width(540.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                // The banner strip: hazard tape, then the words.
+                let (strip, _) = ui.allocate_exact_size(egui::vec2(540.0, 40.0), egui::Sense::hover());
+                ui.painter().rect_filled(strip, 0.0, egui::Color32::from_rgb(25, 20, 6));
+                crate::ui::crt::paint_hazard_tape(ui.painter(), egui::Rect::from_min_size(strip.min, egui::vec2(18.0, strip.height())));
+                ui.painter().hline(strip.x_range(), strip.bottom() - 0.5, egui::Stroke::new(1.0_f32, theme::HAZARD_YELLOW.gamma_multiply(0.35)));
+                ui.allocate_ui_at_rect(strip.with_min_x(strip.left() + 32.0).shrink2(egui::vec2(0.0, 6.0)), |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.label(egui::RichText::new("Watching only.").font(theme::strong(theme::FS_SM)).color(theme::SEV_MEDIUM));
+                        ui.label(egui::RichText::new("No Administrator rights.").font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_2));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(12.0);
+                            if theme::button(ui, theme::Btn::Primary, "Restart as admin", true, true).clicked() { restart = true; }
+                        });
+                    });
+                });
+                egui::Frame::none().inner_margin(egui::Margin { left: 22.0, right: 22.0, top: 20.0, bottom: 20.0 }).show(ui, |ui| {
+                    ui.set_width(540.0 - 44.0);
+                    ui.spacing_mut().item_spacing.y = 14.0;
+                    ui.label(theme::lbl("limited \u{00B7} what still works, what\u{2019}s off"));
+                    ui.columns(2, |c| {
+                        let list = |ui: &mut egui::Ui, title: &str, col: egui::Color32, mark: &str, items: &[String]| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            ui.label(theme::lbl(title).color(col));
+                            for it in items {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.label(egui::RichText::new(mark).font(theme::strong(12.5)).color(col));
+                                    ui.label(egui::RichText::new(it).font(theme::mono(12.5)).color(theme::COLOR_TEXT_2));
+                                });
+                            }
+                        };
+                        list(&mut c[0], "still working", theme::EVIDENCE_POS, "\u{2713}", &["See every connection".into(), "Verdicts and evidence".into(),
+                            "Detections and incidents".into(), "Freeze a program".into(), "Map, graph, history".into()]);
+                        let mut off = vec!["Block with the firewall".to_string(), "Kick a connection".to_string()];
+                        if !unnamed.is_empty() { off.push(format!("Names of {} program{}", unnamed.len(), if unnamed.len() == 1 { "" } else { "s" })); }
+                        off.push("Network jails".into());
+                        list(&mut c[1], "off until admin", theme::SEV_MEDIUM, "\u{25CB}", &off);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        theme::button(ui, theme::Btn::Secondary, "Block address", false, false)
+                            .on_hover_text("Needs Administrator \u{2014} restart as admin");
+                        ui.label(egui::RichText::new("Disabled buttons always say why on hover \u{2014} and how to turn them on.")
+                            .font(theme::mono(11.5)).color(theme::COLOR_TEXT_DIM));
+                    });
+                });
+            });
+        });
+        let clicked_outside = ctx.input(|i| i.pointer.any_pressed())
+            && !ctx.input(|i| i.pointer.interact_pos()).map_or(false, |p| resp.response.rect.contains(p));
+        if clicked_outside && !self.limited_just_opened { close = true; }
+        self.limited_just_opened = false;
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) { close = true; }
+        if restart { self.pending_elevate = true; close = true; }
+        if close { self.limited_open = None; }
+    }
+
+    /// Degraded (board G): each sensor that failed or went stale, why, and
+    /// its fix — from the Protection tile's "Why?".
+    fn show_degraded_panel(&mut self, ctx: &egui::Context) {
+        if !self.degraded_open { return; }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+        enum Fix { Admin, Lists, None }
+        // (glyph, colour, edge, title, words, technical, fix, warm)
+        let mut items: Vec<(&str, egui::Color32, egui::Color32, String, String, String, Fix, bool)> = Vec::new();
+        if !self.file_mon.is_available() {
+            items.push(("\u{25B2}", theme::SEV_HIGH, theme::SEV_HIGH.gamma_multiply(0.4), "File watch is off".into(),
+                "Windows refused the file-events feed, so ThoughtSlayer can\u{2019}t see a program reading your saved browser passwords.".into(),
+                self.file_mon.error().map(|e| format!("Technical: {}", e)).unwrap_or_default(), if self.is_elevated { Fix::None } else { Fix::Admin }, true));
+        }
+        if !self.etw.is_available() || (!self.etw.dns_on() && !self.etw.bytes_on()) {
+            items.push(("\u{25B2}", theme::SEV_HIGH, theme::SEV_HIGH.gamma_multiply(0.4), "Kernel events are off".into(),
+                "Without Windows event tracing, name lookups and bytes per connection can\u{2019}t be seen; six detectors are off.".into(),
+                String::new(), if self.is_elevated { Fix::None } else { Fix::Admin }, true));
+        } else if !self.etw.bytes_on() {
+            items.push(("\u{25B2}", theme::SEV_MEDIUM, theme::SEV_MEDIUM.gamma_multiply(0.4), "Bytes per connection are off".into(),
+                "Name lookups are watched, but Windows only shares bytes per connection with Administrator: EXFIL, upload sizes, heartbeats and who-spoke-first can\u{2019}t be seen.".into(),
+                format!("Technical: Kernel-Network refused (error {}).", self.etw.network_status()),
+                if self.is_elevated { Fix::None } else { Fix::Admin }, true));
+        } else if !self.etw.dns_on() {
+            items.push(("\u{25B2}", theme::SEV_MEDIUM, theme::SEV_MEDIUM.gamma_multiply(0.4), "Name lookups are off".into(),
+                "Bytes per connection are watched, but Windows refused the name-lookup feed: DIRECT-IP, DGA, CANARY, DNS-EXFIL and WEB-SERVICE can\u{2019}t run.".into(),
+                String::new(), if self.is_elevated { Fix::None } else { Fix::Admin }, true));
+        }
+        let age = self.tracker.threat_intel.as_deref().and_then(|t| t.oldest_file_age_days());
+        if let Some(d) = age.filter(|d| *d > 7.0 && now >= self.lists_reminder) {
+            items.push(("\u{25CC}", theme::COLOR_UNKNOWN, theme::COLOR_HAIR_2, format!("Threat lists are {:.0} days old", d),
+                "New bad addresses since then won\u{2019}t be recognised. Everything else still works.".into(), String::new(), Fix::Lists, false));
+        }
+        if !self.kernel.is_available() {
+            items.push(("\u{25CB}", theme::COLOR_TEXT_DIM, theme::COLOR_HAIR, "Kernel driver not loaded".into(),
+                "Blocking falls back to the firewall plus connection resets. Slightly slower, just as effective.".into(), String::new(), Fix::None, false));
+        }
+        if !self.is_elevated {
+            items.push(("!", theme::SEV_MEDIUM, theme::SEV_MEDIUM.gamma_multiply(0.4), "Firewall control is off".into(),
+                "Without Administrator, ThoughtSlayer watches but can\u{2019}t block or cut connections.".into(), String::new(), Fix::Admin, false));
+        }
+        let mut close = false;
+        let mut go_admin = false;
+        let mut go_lists = false;
+        let mut remind = false;
+        let mut explain = false;
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("degraded_scrim")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+            let r = ui.allocate_rect(screen, egui::Sense::click());
+            ui.painter().rect_filled(screen, 0.0, egui::Color32::from_rgba_premultiplied(2, 1, 1, 170));
+            if r.clicked() { close = true; }
+        });
+        egui::Area::new(egui::Id::new("degraded_panel")).order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
+            theme::panel_with(ui, theme::panel_frame().inner_margin(egui::Margin::same(22.0)), theme::P_PHOSPHOR, |ui| {
+                ui.set_width(560.0);
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.horizontal(|ui| {
+                    ui.label(theme::lbl("degraded \u{00B7} what failed or went stale"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::icon_button(ui, 28.0, true, |p, r, c| {
+                            let r = egui::Rect::from_center_size(r.center(), egui::vec2(8.0, 8.0));
+                            let s = egui::Stroke::new(1.4_f32, c);
+                            p.line_segment([r.left_top(), r.right_bottom()], s);
+                            p.line_segment([r.right_top(), r.left_bottom()], s);
+                        }).on_hover_text("Close (Esc)").clicked() { close = true; }
+                    });
+                });
+                if items.is_empty() {
+                    ui.label(egui::RichText::new("\u{25CF} Every sensor is working.").font(theme::display(28.0)).color(theme::COLOR_FRIEND));
+                }
+                for (glyph, col, edge, title, words, tech, fix, warm) in &items {
+                    let fr = egui::Frame::none().rounding(4.0).stroke(egui::Stroke::new(1.0_f32, *edge))
+                        .fill(if *warm { egui::Color32::from_rgb(30, 17, 7) } else { egui::Color32::TRANSPARENT })
+                        .inner_margin(egui::Margin::same(12.0));
+                    fr.show(ui, |ui| {
+                        ui.set_width(560.0 - 26.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let (gr, _) = ui.allocate_exact_size(egui::vec2(12.0, 18.0), egui::Sense::hover());
+                            ui.painter().text(gr.center(), egui::Align2::CENTER_CENTER, *glyph, theme::strong(15.0), *col);
+                            ui.vertical(|ui| {
+                                ui.set_width(560.0 - 26.0 - 22.0);
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.label(egui::RichText::new(title).font(theme::strong(13.5)).color(theme::COLOR_TEXT));
+                                ui.add(egui::Label::new(egui::RichText::new(words).font(theme::mono(12.5)).color(theme::COLOR_TEXT_2)).wrap());
+                                if !tech.is_empty() {
+                                    ui.add(egui::Label::new(egui::RichText::new(tech).font(theme::mono(11.5)).color(theme::COLOR_TEXT_DIM)).wrap());
+                                }
+                                match fix {
+                                    Fix::Admin => { ui.horizontal(|ui| {
+                                        if theme::button(ui, theme::Btn::Secondary, "Try again as admin", true, true).clicked() { go_admin = true; }
+                                        if theme::button(ui, theme::Btn::Quiet, "Explain", true, true).clicked() { explain = true; }
+                                    }); }
+                                    Fix::Lists => { ui.horizontal(|ui| {
+                                        if theme::button(ui, theme::Btn::Primary, "Update the lists\u{2026}", true, true)
+                                            .on_hover_text("Downloads public threat lists (asks first). Nothing about you is sent.").clicked() { go_lists = true; }
+                                        if theme::button(ui, theme::Btn::Quiet, "Remind me next week", true, true).clicked() { remind = true; }
+                                    }); }
+                                    Fix::None => {}
+                                }
+                            });
+                        });
+                    });
+                }
+                ui.label(egui::RichText::new("The Protection tile on the dashboard counts these honestly: working sensors out of six, not a green light.")
+                    .font(theme::mono(11.5)).color(theme::COLOR_TEXT_DIM));
+            });
+        });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) { close = true; }
+        if go_admin { self.pending_elevate = true; close = true; }
+        if go_lists { self.view = MainView::Actions; self.action_view.show_tools_tab(); close = true; }
+        if remind { self.lists_reminder = now + 7.0 * 86_400.0; }
+        if explain { self.explain("posture"); close = true; }
+        if close { self.degraded_open = false; }
+    }
+
+    // ── Wide-action confirm (board F) ──────────────────────────────
+
+    /// Ask before a block: what it cuts off, the rules it creates, how to
+    /// undo it, and (optionally) take it away again after an hour.
+    fn show_block_confirm(&mut self, ctx: &egui::Context) {
+        let Some(c) = self.block_confirm.clone() else { return };
+        #[derive(PartialEq)]
+        enum Go { None, Do, Cancel }
+        let mut go = Go::None;
+        let mut auto_lift = c.auto_lift;
+        // What it touches, said plainly.
+        let (title, body, creates, button) = match &c.target {
+            BlockTarget::Address(ip) => {
+                let progs: Vec<String> = {
+                    let mut v: Vec<String> = self.records.iter().filter(|r| &r.key.remote_addr == ip)
+                        .map(|r| r.process_name.clone()).collect();
+                    v.sort(); v.dedup(); v
+                };
+                let geo = self.records.iter().find(|r| &r.key.remote_addr == ip).map(|r| r.geo.clone())
+                    .unwrap_or_else(|| self.geo.lookup(ip));
+                let owner = geo.asn.split_once(' ').map(|(_, o)| o.trim().to_string()).unwrap_or_default();
+                let place = [owner.as_str(), geo.country_code.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(", ");
+                let mut body: Vec<(String, egui::Color32)> = vec![(
+                    format!("{}{} ", ip, if place.is_empty() { String::new() } else { format!(" ({})", place) }), theme::COLOR_TEXT_2)];
+                if progs.is_empty() {
+                    body.push(("isn't in use right now. Blocking it stops every program on this PC from reaching it.".into(), theme::COLOR_TEXT_2));
+                } else {
+                    body.push(("is in use by ".into(), theme::COLOR_TEXT_2));
+                    body.push((list_words(&progs, 3), theme::COLOR_TEXT));
+                    body.push((". Blocking it stops ".into(), theme::COLOR_TEXT_2));
+                    body.push(("every program on this PC".into(), theme::SEV_HIGH));
+                    body.push((" from reaching it.".into(), theme::COLOR_TEXT_2));
+                }
+                if crate::utils::net::is_local_ip(ip) {
+                    body.push((" It is on your own network \u{2014} blocking your router or a shared device can cut you off.".into(), theme::SEV_HIGH));
+                }
+                (format!("Block {}?", ip), body,
+                 format!("in and out \u{00B7} ThoughtSlayer_block_{}_in/out", ip), format!("Block {}", ip))
+            }
+            BlockTarget::Program { name, path, more } => {
+                let ours = |p: &str| p.eq_ignore_ascii_case(path) || more.iter().any(|m| m.eq_ignore_ascii_case(p));
+                let pids: std::collections::HashSet<u32> = self.records.iter()
+                    .filter(|r| ours(&r.process_path)).map(|r| r.pid).collect();
+                let open = self.records.iter().filter(|r| ours(&r.process_path)).count();
+                let mut svcs: Vec<String> = pids.iter().filter_map(|p| self.table.services.get(p))
+                    .flat_map(|s| s.full.split(", ").map(|x| x.split(" (").next().unwrap_or(x).to_string()).collect::<Vec<_>>())
+                    .collect();
+                svcs.sort(); svcs.dedup();
+                let mut body: Vec<(String, egui::Color32)> = Vec::new();
+                if !svcs.is_empty() {
+                    body.push((format!("{} runs ", name), theme::COLOR_TEXT_2));
+                    body.push((format!("{} Windows service{}", svcs.len(), if svcs.len() == 1 { "" } else { "s" }), theme::COLOR_TEXT));
+                    body.push((". Blocking it will also stop ".into(), theme::COLOR_TEXT_2));
+                    body.push((list_words(&svcs, 3), theme::SEV_HIGH));
+                    body.push((".".into(), theme::COLOR_TEXT_2));
+                } else {
+                    body.push((format!("{} has {} connection{} open right now. Blocking it cuts ", name, open, if open == 1 { "" } else { "s" }), theme::COLOR_TEXT_2));
+                    body.push(("all of them, in and out".into(), theme::SEV_HIGH));
+                    body.push((", and it can't reach anything until you unblock it. The program keeps running.".into(), theme::COLOR_TEXT_2));
+                }
+                let base = crate::core::firewall::program_block_rule_base(path);
+                let files = 1 + more.len();
+                if files > 1 {
+                    body.push((format!(" {} different files run as {} right now; ", files, name), theme::COLOR_TEXT_2));
+                    body.push(("all of them are blocked".into(), theme::SEV_HIGH));
+                    body.push((".".into(), theme::COLOR_TEXT_2));
+                }
+                let rules = if files > 1 { format!("{} blocks \u{00B7} 2 per file \u{00B7} {}_in/out \u{2026}", files * 2, base) }
+                            else { format!("in and out \u{00B7} {}_in/out", base) };
+                (format!("Block every connection from {}?", name), body, rules, format!("Block {}", name))
+            }
+        };
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("block_scrim")).order(egui::Order::Foreground).fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let r = ui.allocate_rect(screen, egui::Sense::click());
+                ui.painter().rect_filled(screen, 0.0, egui::Color32::from_rgba_premultiplied(2, 1, 1, 184));
+                if r.clicked() { go = Go::Cancel; }
+            });
+        egui::Area::new(egui::Id::new("block_confirm")).order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                let frame = theme::panel_frame().inner_margin(egui::Margin::same(20.0))
+                    .stroke(egui::Stroke::new(1.0_f32, theme::SEV_CRITICAL.gamma_multiply(0.55)));
+                theme::panel_with(ui, frame, theme::P_PHOSPHOR, |ui| {
+                    ui.set_width(430.0);
+                    ui.spacing_mut().item_spacing.y = 14.0;
+                    ui.add(egui::Label::new(egui::RichText::new(&title).font(theme::strong(17.0)).color(theme::COLOR_TEXT)).wrap());
+                    let mut job = egui::text::LayoutJob::default();
+                    for (t, col) in &body {
+                        job.append(t, 0.0, egui::TextFormat { font_id: theme::mono(12.5), color: *col,
+                            line_height: Some(20.0), ..Default::default() });
+                    }
+                    job.wrap.max_width = 430.0;
+                    ui.label(job);
+                    // Creates / Undo, in a dashed box (Creates wraps: rule names are long).
+                    let mut cjob = egui::text::LayoutJob::single_section(creates.clone(),
+                        egui::TextFormat { font_id: theme::mono(theme::FS_SM), color: theme::COLOR_TEXT, ..Default::default() });
+                    cjob.wrap.max_width = 430.0 - 108.0 - 12.0;
+                    cjob.wrap.break_anywhere = true;
+                    let cg = ui.painter().layout_job(cjob);
+                    let (box_r, _) = ui.allocate_exact_size(egui::vec2(430.0, cg.size().y + 36.0), egui::Sense::hover());
+                    {
+                        let p = ui.painter();
+                        let st = egui::Stroke::new(1.0_f32, theme::COLOR_HAIR_2);
+                        let dash = |a: egui::Pos2, b: egui::Pos2| p.add(egui::Shape::dashed_line(&[a, b], st, 4.0, 3.0));
+                        dash(box_r.left_top(), box_r.right_top());
+                        dash(box_r.left_bottom(), box_r.right_bottom());
+                        dash(box_r.left_top(), box_r.left_bottom());
+                        dash(box_r.right_top(), box_r.right_bottom());
+                        let row = |y: f32, k: &str, v: &str| {
+                            p.text(egui::pos2(box_r.left() + 12.0, y), egui::Align2::LEFT_CENTER, k, theme::mono(theme::FS_SM), theme::COLOR_TEXT_DIM);
+                            let g = crate::ui::grid::elided(p, v, theme::COLOR_TEXT, theme::FS_SM, box_r.width() - 108.0 - 12.0);
+                            p.galley(egui::pos2(box_r.left() + 108.0, y - g.size().y / 2.0), g, theme::COLOR_TEXT);
+                        };
+                        p.text(egui::pos2(box_r.left() + 12.0, box_r.top() + 10.0), egui::Align2::LEFT_TOP, "Creates", theme::mono(theme::FS_SM), theme::COLOR_TEXT_DIM);
+                        p.galley(egui::pos2(box_r.left() + 108.0, box_r.top() + 10.0), cg.clone(), theme::COLOR_TEXT);
+                        row(box_r.bottom() - 15.0, "Undo", "Unblock in History, any time");
+                    }
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut auto_lift, egui::RichText::new("Remove the block automatically after 1 hour")
+                            .font(theme::mono(12.5)).color(theme::COLOR_TEXT_2))
+                            .on_hover_text("ThoughtSlayer takes the rules away itself when the hour is up (also after a restart).");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let b = theme::button(ui, theme::Btn::DangerPrimary, &button, false, self.is_elevated);
+                            if self.is_elevated { if b.clicked() { go = Go::Do; } }
+                            else { b.on_hover_text("Needs Administrator \u{2014} restart as admin to use it."); }
+                            if theme::button(ui, theme::Btn::Secondary, "Cancel", false, true).clicked() { go = Go::Cancel; }
+                        });
+                    });
+                });
+            });
+        if let Some(bc) = self.block_confirm.as_mut() { bc.auto_lift = auto_lift; }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) { go = Go::Cancel; }
+        match go {
+            Go::None => {}
+            Go::Cancel => self.block_confirm = None,
+            Go::Do => {
+                self.block_confirm = None;
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+                // The hour-long lift is promised only for a block that was
+                // actually submitted: a refused one (no Administrator, a
+                // protected program) must leave no lift behind — at the next
+                // elevated run it would remove a block the user made earlier.
+                self.action_view.note = None;
+                match c.target {
+                    BlockTarget::Address(ip) => {
+                        // A block that was already there keeps the life it had:
+                        // ticking the box must not put an hour on a block made
+                        // to stay, and unticking it takes away an older promise.
+                        let had = self.ip_blocked_lasting(&ip);
+                        let lift = self.timed_lifts.iter().find(|t| t.ip.as_deref() == Some(ip.as_str())).cloned();
+                        self.run_action(Action::BlockIp(ip.clone()));
+                        if !auto_lift {
+                            self.forget_ip_lift(&ip);
+                        } else if self.last_action_ok() {
+                            if !had {
+                                self.add_timed_lift(TimedLift { at: now + 3600.0, ip: Some(ip), program: None, temporary: false });
+                            } else if let Some(t) = lift {
+                                // The action dropped it; the block keeps the life it had.
+                                self.add_timed_lift(TimedLift { temporary: false, ..t });
+                            } else {
+                                if let Some((note, _)) = self.action_view.note.as_mut() {
+                                    note.push_str(" \u{2014} it stays until you unblock it (the 1-hour removal applies to new blocks only)");
+                                }
+                            }
+                        }
+                    }
+                    BlockTarget::Program { name, path, more } => {
+                        // One action (and one History entry with its undo) per file.
+                        for path in std::iter::once(path).chain(more) {
+                            self.run_action(Action::BlockProgram { name: name.clone(), path: path.clone() });
+                            if !auto_lift { self.forget_program_lift(&path); }
+                            else if self.last_action_ok() {
+                                self.add_timed_lift(TimedLift { at: now + 3600.0, ip: None, program: Some((name.clone(), path)), temporary: false });
+                            }
+                        }
+                    }
+                }
+                if let Some((note, ok)) = self.action_view.note.clone() {
+                    self.push_toast(note, if ok { theme::COLOR_GOLD_BRIGHT } else { theme::SEV_MEDIUM }, now);
+                }
+            }
+        }
+    }
+
+    // ── Timed lifts ("Remove the block automatically after 1 hour") ─
+
+    /// The action `run_action` just ran went through (its note says ok).
+    fn last_action_ok(&self) -> bool {
+        matches!(self.action_view.note, Some((_, true)))
+    }
+
+    fn timed_lifts_path(&self) -> std::path::PathBuf { self.data_dir.join("timed_unblocks.json") }
+
+    fn load_timed_lifts(data_dir: &std::path::Path) -> Vec<TimedLift> {
+        let path = data_dir.join("timed_unblocks.json");
+        match std::fs::read_to_string(&path) {
+            Ok(s) => match serde_json::from_str::<Vec<TimedLift>>(&s) {
+                Ok(v) => Self::lifts_still_due(v),
+                Err(_) => { crate::utils::fsx::quarantine(&path); Vec::new() }
+            },
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Lifts read back at start. A temporary block ended with the run that
+    /// made it: kept, its lift would later "remove" nothing, say so in HISTORY
+    /// and offer an undo that makes a lasting block you never asked for.
+    fn lifts_still_due(mut v: Vec<TimedLift>) -> Vec<TimedLift> {
+        v.retain(|t| !t.temporary);
+        v
+    }
+
+    fn save_timed_lifts(&self) {
+        if let Ok(json) = serde_json::to_string_pretty(&self.timed_lifts) {
+            let _ = crate::utils::fsx::write_atomic(&self.timed_lifts_path(), json);
+        }
+    }
+
+    fn add_timed_lift(&mut self, t: TimedLift) {
+        self.timed_lifts.retain(|x| !(x.ip == t.ip && x.program == t.program));
+        self.timed_lifts.push(t);
+        // Bounded: the oldest promises go first (they are the nearest due).
+        while self.timed_lifts.len() > MAX_TIMED_LIFTS {
+            if let Some(i) = self.timed_lifts.iter().enumerate()
+                .min_by(|a, b| a.1.at.partial_cmp(&b.1.at).unwrap_or(std::cmp::Ordering::Equal)).map(|(i, _)| i) {
+                self.timed_lifts.remove(i);
+            }
+        }
+        self.save_timed_lifts();
+    }
+
+    /// The address was unblocked, or blocked again to stay: the lift promised
+    /// for an earlier block goes too. Left behind, it would remove — up to an
+    /// hour later — a block made since.
+    fn forget_ip_lift(&mut self, ip: &str) {
+        let n = self.timed_lifts.len();
+        self.timed_lifts.retain(|t| t.ip.as_deref() != Some(ip));
+        if self.timed_lifts.len() != n { self.save_timed_lifts(); }
+    }
+
+    /// The same for a program's block (by its file).
+    fn forget_program_lift(&mut self, path: &str) {
+        let n = self.timed_lifts.len();
+        self.timed_lifts.retain(|t| t.program.as_ref().map_or(true, |(_, p)| p != path));
+        if self.timed_lifts.len() != n { self.save_timed_lifts(); }
+    }
+
+    /// Take away blocks whose hour is up. Needs Administrator; without it
+    /// they wait (and the history says so once).
+    fn tick_timed_lifts(&mut self, now: f64) {
+        if self.timed_lifts.is_empty() || !self.timed_lifts.iter().any(|t| t.at <= now) { return; }
+        if !self.is_elevated { return; }
+        let due: Vec<TimedLift> = self.timed_lifts.iter().filter(|t| t.at <= now).cloned().collect();
+        self.timed_lifts.retain(|t| t.at > now);
+        for t in due {
+            match (t.ip, t.program) {
+                (Some(ip), _) => {
+                    // That block only: per-app rules for the same address
+                    // (a Zero-Trust policy's, say) were never part of the promise.
+                    self.fw_worker.submit(FwOp::UnblockWide, &ip, FwOrigin::Manual);
+                    self.action_history.record(now, format!("Unblock {}", ip), "its hour was up \u{2014} removal requested".to_string(), true, Some(UndoOp::Block(ip)));
+                }
+                (None, Some((name, path))) => {
+                    self.fw_worker.submit_program_op(FwOp::UnblockProgram, &path, FwOrigin::ProgramBlock);
+                    self.action_history.record(now, format!("Unblock {}", name), "its hour was up \u{2014} removal requested".to_string(), true,
+                        Some(UndoOp::BlockProgram { name, path }));
+                }
+                _ => {}
+            }
+        }
+        self.action_history.save_if_dirty();
+        self.save_timed_lifts();
+    }
+
+    /// A program with no Zero-Trust policy of its own, started by one that
+    /// has one, is held to that policy (BATCH4 I-2). Your own mark on the
+    /// address and local peers decide first, as they do for the program's own.
+    /// Also returns the ancestor whose policy it broke.
+    fn inherited_policy(&self, name: &str, chain: &[String], ip: &str, port: u16) -> Option<(crate::core::models::ClassifyResult, String)> {
+        if chain.is_empty() || crate::utils::net::is_local_ip(ip) || self.tracker.manual_mark(ip).is_some() { return None; }
+        let (anc, v) = self.tracker.process_policy.as_ref()?.check_inherited(name, chain, ip, port)?;
+        Some((crate::core::models::ClassifyResult {
+            classification: Classification::Foe,
+            reason: format!("policy: {}", v.reason),
+            policy_action: v.action,
+            honeypot_score: 0,
+            is_intel_hit: false,
+        }, anc))
+    }
+
+    /// The hold that covers process `pid` (or an ancestor in its `lineage`)
+    /// and does NOT allow `ip`. Pid and start time both match: a reused pid
+    /// is someone else, and so is one whose start time can't be read.
+    fn containment_for(&self, pid: u32, lineage: &[(u32, String)], ip: &str) -> Option<usize> {
+        if self.contained.is_empty() || pid <= 4 { return None; }
+        let ip = crate::utils::net::normalize_ip(ip);
+        let held = |c: &Containment, p: u32| c.pids.iter().any(|&(hp, st)| hp == p
+            && same_start(st, ProcessResolver::process_start_unix(p)));
+        self.contained.iter().position(|c| !c.allowed.contains(&ip)
+            && (held(c, pid) || lineage.iter().any(|(p, _)| held(c, *p))))
+    }
+
+    /// A new connection from a held process to somewhere outside its normal:
+    /// cut it (Administrator) and say so once per address. No rule is made.
+    fn enforce_containment(&mut self, key: &ConnectionKey, pid: u32, name: &str) {
+        if self.contained.is_empty() || crate::utils::net::is_local_ip(&key.remote_addr) { return; }
+        let lineage = self.resolver.resolve_lineage(pid);
+        let Some(ci) = self.containment_for(pid, &lineage, &key.remote_addr) else { return };
+        let cut = self.is_elevated && self.firewall.kick_connection(&key.local_addr, key.local_port, &key.remote_addr, key.remote_port).0;
+        let c = &mut self.contained[ci];
+        if cut { c.cut += 1; }
+        if c.told.len() < 256 && c.told.insert(key.remote_addr.clone()) {
+            let line = format!("\u{1F916} [{}] contained: {} \u{2192} {}:{} is outside what these programs used before this copy started \u{2014} {}",
+                c.playbook, name, key.remote_addr, key.remote_port,
+                if cut { "connection cut" } else if self.is_elevated { "couldn't cut it" } else { "not cut (needs Administrator)" });
+            self.alerts.push(line, AlertTag::Policy);
+        }
+    }
+
+    fn remember_lifted(&mut self, incident: u64) {
+        if !self.contain_lifted.contains(&incident) {
+            if self.contain_lifted.len() >= 64 { self.contain_lifted.remove(0); }
+            self.contain_lifted.push(incident);
+        }
+    }
+
+    /// ContainTree (BATCH4 I-3): a multi-stage incident's own processes are held
+    /// to the addresses they used before it began, for an hour. Protected
+    /// Windows programs are never held; nothing is written to the firewall; an
+    /// incident whose hold ended or was lifted is never held again; the
+    /// playbook's dry-run only says what it would do.
+    fn contain_tree(&mut self, a: &PlannedAction, now: f64) {
+        const MAX_CONTAINED: usize = 8;
+        let want = a.process.to_ascii_lowercase();
+        let Some(inc) = self.correlation.ranked().into_iter()
+            .filter(|i| (a.target_pid > 4 && i.pids.contains(&a.target_pid)) || (!want.is_empty() && i.process == want))
+            .max_by(|x, y| x.last_seen.total_cmp(&y.last_seen)) else { return };
+        if !inc.is_multistage() { return; } // one technique: the other playbooks' job
+        let id = inc.id;
+        if self.contain_lifted.contains(&id) || self.contained.iter().any(|c| c.incident == id) { return; }
+        let mut procs: Vec<(u32, String)> = inc.members.iter().cloned().collect();
+        if procs.is_empty() { procs = inc.pids.iter().map(|&p| (p, inc.process.clone())).collect(); }
+        procs.retain(|(p, n)| *p > 4 && !n.is_empty() && !is_protected_process(n));
+        procs.dedup();
+        if procs.is_empty() { return; }
+        // A process whose start time can't be read (it has already ended, or
+        // it is elevated and ThoughtSlayer isn't) can never be matched to a
+        // later connection, so it can't be held. Leave those out; with none
+        // left, say so instead of announcing a hold that holds nothing.
+        let held: Vec<(u32, Option<f64>)> = procs.iter().map(|(p, _)| (*p, ProcessResolver::process_start_unix(*p)))
+            .filter(|(_, st)| st.is_some()).collect();
+        if held.is_empty() {
+            if !a.dry_run {
+                let who = procs.iter().map(|(_, n)| n.to_ascii_lowercase()).collect::<std::collections::BTreeSet<_>>()
+                    .into_iter().collect::<Vec<_>>().join(", ");
+                self.remember_lifted(id); // not retried: these processes won't become readable
+                self.alerts.push(format!("\u{1F916} [{}] couldn't contain {} (incident #{}) \u{2014} its processes have ended{}; nothing is held",
+                    a.playbook, who, id, if self.is_elevated { "" } else { " or can't be read without Administrator" }), AlertTag::Warn);
+            }
+            return;
+        }
+        procs.retain(|(p, _)| held.iter().any(|(h, _)| h == p));
+        let names: std::collections::BTreeSet<String> = procs.iter().map(|(_, n)| n.to_ascii_lowercase()).collect();
+        let pids: Vec<u32> = procs.iter().map(|(p, _)| *p).collect();
+        // Their own normal: public addresses these programs used before THIS
+        // copy of them started (and before the incident) — never the held
+        // processes' own traffic, the incident's peers, a listed address or
+        // a FOE verdict.
+        let cutoff = containment_cutoff(inc.first_seen, &held);
+        let bad: std::collections::HashSet<String> = inc.remotes.iter().map(|r| crate::utils::net::normalize_ip(r)).collect();
+        let usable = |ip: &str| !ip.is_empty() && !crate::utils::net::is_local_ip(ip) && !bad.contains(&crate::utils::net::normalize_ip(ip))
+            && !self.tracker.threat_intel.as_deref().map_or(false, |t| t.is_threat(ip));
+        let allowed = containment_normal(self.conn_log.entries().iter(), &names, &pids, cutoff, usable);
+        let who = names.iter().cloned().collect::<Vec<_>>().join(", ");
+        let mins = (crate::core::playbook::CONTAIN_SECS / 60.0) as u32;
+        if a.dry_run {
+            self.push_threat_alert(now, format!("\u{1F916} [{}] DRY-RUN would contain {} (pid {}) for {} min \u{2014} their new TCP connections only to the {} addresses these programs used before this copy started; UDP isn't held, no firewall rules \u{2014} {}",
+                a.playbook, who, pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", "), mins, allowed.len(), a.reason), AlertTag::Warn);
+            return;
+        }
+        if self.contained.len() >= MAX_CONTAINED {
+            // The oldest hold ends now, before its hour: say so, and say it in
+            // History too (its entry still reads "until HH:MM").
+            let old = self.contained.remove(0);
+            self.remember_lifted(old.incident);
+            self.alerts.push(format!("Containment of {} (incident #{}) ended early \u{2014} at most {} holds at once, and a new one took its place; {} connection{} cut while it lasted",
+                old.names, old.incident, MAX_CONTAINED, old.cut, if old.cut == 1 { "" } else { "s" }), AlertTag::Policy);
+            self.action_history.record(now, format!("Containment of {} ended early (incident #{})", old.names, old.incident),
+                format!("a new hold took its place \u{2014} at most {} at once", MAX_CONTAINED), true, None);
+        }
+        let n_allowed = allowed.len();
+        let until = now + crate::core::playbook::CONTAIN_SECS;
+        self.contained.push(Containment { incident: id, pids: held, names: who.clone(), allowed, until,
+            playbook: a.playbook.clone(), told: Default::default(), cut: 0 });
+        // Live connections outside their normal: cut now, the same way.
+        let live: Vec<(ConnectionKey, u32, String)> = self.records.iter()
+            .filter(|r| pids.contains(&r.pid) && !r.inbound && r.key.protocol != "UDP")
+            .map(|r| (r.key.clone(), r.pid, r.process_name.clone())).collect();
+        for (k, p, n) in live { self.enforce_containment(&k, p, &n); }
+        let clock = chrono::Local::now() + chrono::Duration::seconds(crate::core::playbook::CONTAIN_SECS as i64);
+        let what = format!("Contain {} for {} min (incident #{})", who, mins, id);
+        let outcome = format!("their new TCP connections anywhere but the {} addresses these programs used before this copy started are {} until {}; UDP isn't held; no firewall rules are made",
+            n_allowed, if self.is_elevated { "cut" } else { "flagged (cutting needs Administrator)" }, clock.format("%H:%M"));
+        self.soar_audit(&format!("CONTAIN incident={} programs=\"{}\" pids={:?} allowed={} playbook={}", id, who, pids, n_allowed, a.playbook));
+        self.push_threat_alert(now, format!("\u{1F916} [{}] {} \u{2014} {}", a.playbook, what, outcome), AlertTag::Policy);
+        self.action_history.record(now, what, outcome, true, Some(UndoOp::LiftContainment { incident: id, names: who }));
+    }
+
+    /// Holds whose hour is up lift themselves (one comparison when idle).
+    fn tick_containment(&mut self, now: f64) {
+        if self.contained.iter().all(|c| c.until > now) { return; }
+        let ended: Vec<(u64, String, u32)> = self.contained.iter().filter(|c| c.until <= now).map(|c| (c.incident, c.names.clone(), c.cut)).collect();
+        self.contained.retain(|c| c.until > now);
+        for (id, who, cut) in ended {
+            self.remember_lifted(id);
+            self.alerts.push(format!("Containment ended (its hour is up): {} \u{2014} {} connection{} cut while it lasted", who, cut, if cut == 1 { "" } else { "s" }), AlertTag::Policy);
+        }
+    }
+
+    // ── Program trust ──────────────────────────────────────────────
+
+    /// A program's trust changed: re-judge its connections now and tell the
+    /// table (menus, header lines).
+    fn after_trust_change(&mut self, name: &str, now: f64) {
+        self.sync_trusted_to_table();
+        let idx: Vec<usize> = self.records.iter().enumerate()
+            .filter(|(_, r)| r.process_name.eq_ignore_ascii_case(name) && r.classification != Classification::Foe)
+            .map(|(i, _)| i).collect();
+        let mut changed: Vec<(ConnectionKey, Classification)> = Vec::new();
+        for i in idx {
+            let (ip, port, pname, path, signed, signer, pending) = {
+                let r = &self.records[i];
+                (r.key.remote_addr.clone(), r.key.remote_port, r.process_name.clone(), r.process_path.clone(),
+                 r.signed, r.signer.clone(), r.sig_pending)
+            };
+            let host = self.dns_cache.get(&ip).filter(|h| !h.is_empty()).cloned();
+            let mut cr = self.tracker.classify_ext_host_asn(&ip, &pname, port, host.as_deref(), &|a| self.geo.asn_number(a));
+            if cr.classification == Classification::Friend && cr.reason == FRIEND_PROCESS_REASON
+                && (pending || path.is_empty() || !self.program_trust_ok(&pname, &path, signed, &signer)) {
+                cr = crate::core::models::ClassifyResult::with_reason(Classification::Unknown,
+                    if pending { FRIEND_PROCESS_PENDING } else { FRIEND_PROCESS_MISMATCH });
+            }
+            // Only the trust decides here: a FOE stays a FOE (filtered above),
+            // and nothing else about the row is touched.
+            if cr.classification == Classification::Foe { continue; }
+            let r = &mut self.records[i];
+            if r.classification != cr.classification || r.verdict_reason != cr.reason {
+                r.classification = cr.classification;
+                r.verdict_reason = cr.reason;
+                changed.push((r.key.clone(), r.classification));
+            }
+            self.assess_record(i, now);
+        }
+        if !changed.is_empty() { self.records_gen = self.records_gen.wrapping_add(1); }
+        for (k, c) in changed { self.conn_log.reclassify_latest(&k, c); }
+    }
+
+    /// The table shows "Stop trusting" and "you trusted it · 12 Sep" from this.
+    fn sync_trusted_to_table(&mut self) {
+        self.table.trusted = self.tracker.trusted_programs()
+            .map(|t| (t.name.to_lowercase(), t.at)).collect();
     }
 
     // ── Toast helper ───────────────────────────────────────────────
+    /// An undo toast for an action that was just taken (boards B and F).
+    fn push_undo_toast(&mut self, title: String, sub: String, record: u64, now: f64) {
+        let id = self.toast_next_id;
+        self.toast_next_id += 1;
+        self.toasts.push(ToastEntry::undo(id, title, sub, record, now));
+        const MAX_TOASTS: usize = 6;
+        if self.toasts.len() > MAX_TOASTS {
+            let drop_n = self.toasts.len() - MAX_TOASTS;
+            self.toasts.drain(..drop_n);
+        }
+    }
+
     fn push_toast(&mut self, msg: impl Into<String>, color: egui::Color32, now: f64) {
         let id = self.toast_next_id;
         self.toast_next_id += 1;
@@ -7413,6 +11995,120 @@ impl ThoughtSlayerApp {
         self.conn_log.reclassify(ip, cls);
     }
 
+    /// Preview `soak` hook: append the alerts raised since the last call to
+    /// `soak_alerts.tsv` (unix time, clock, tag, threat?, guide, message).
+    /// Only the harness sets the hook; it writes its own data copy only.
+    fn soak_log_alerts(&mut self) {
+        use std::io::Write;
+        let last = self.preview_soak.unwrap_or(0);
+        let new: Vec<String> = self.alerts.entries().iter().filter(|e| e.id > last).map(|e| format!("{:.0}\t{}\t{:?}\t{}\t{}\t{}\n",
+            now_unix_secs(), e.timestamp, e.tag, e.threat, e.guide, e.message.replace(['\t', '\n'], " "))).collect();
+        let Some(max) = self.alerts.entries().iter().map(|e| e.id).max().filter(|&m| m > last) else { return };
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.data_dir.join("soak_alerts.tsv")) {
+            for l in &new { let _ = f.write_all(l.as_bytes()); }
+        }
+        self.preview_soak = Some(max);
+    }
+
+    /// Preview `soak` hook: the run's totals so far, rewritten each tick so
+    /// they are there however the run ends.
+    fn soak_write_totals(&mut self, now: f64) {
+        use crate::core::soak::judged;
+        for r in &self.records {
+            self.soak_tally.observe(&r.key, judged(r.classification, r.evidence.assessed, r.evidence.routine));
+        }
+        let programs = |v: Vec<&crate::core::firsts::First>| v.iter().filter(|f| f.kind == FirstKind::Program).count();
+        let report = self.soak_tally.report(programs(self.firsts.since(self.session_start)), programs(self.firsts.today(now)));
+        let _ = crate::utils::fsx::write_atomic(&self.data_dir.join("soak_totals.txt"), report);
+    }
+
+    /// A live row whose process tree read empty when it was first seen (the
+    /// lookup failed then) gets it read again before it is judged again.
+    /// Only while the connection is open: its pid is still that process.
+    fn refresh_empty_chain(&mut self, i: usize) {
+        let Some(r) = self.records.get(i) else { return };
+        if !r.spawn_chain.is_empty() || r.pid <= 4 || r.state == "CLOSED" { return; }
+        let pid = r.pid;
+        let chain = self.resolver.resolve_spawn_chain(pid);
+        if !chain.is_empty() {
+            if let Some(r) = self.records.get_mut(i) {
+                if r.parent_process_name.is_empty() { r.parent_process_name = chain[0].clone(); }
+                r.spawn_chain = chain;
+            }
+        }
+    }
+
+    /// Your mark on `ip` is gone: judge its live connections again by the
+    /// rules, the lists and the program's integrity — as a new connection
+    /// would be — instead of reading all of them UNKNOWN (which hid a
+    /// threat-list address until its program reconnected). No new signals
+    /// are raised: each was raised when the connection was first seen.
+    fn rejudge_ip(&mut self, ip: &str) {
+        self.records_gen = self.records_gen.wrapping_add(1);
+        let host = self.host_behind(ip);
+        let now = now_unix_secs();
+        let mut worst = Classification::Unknown;
+        let mut judged: Vec<usize> = Vec::new();
+        for i in 0..self.records.len() {
+            if self.records[i].key.remote_addr != ip { continue; }
+            judged.push(i);
+            self.refresh_empty_chain(i);
+            let r = &self.records[i];
+            let mut cr = self.tracker.classify_ext_host_asn(ip, &r.process_name, r.key.remote_port, host.as_deref(), &|a| self.geo.asn_number(a));
+            if cr.reason.starts_with(LOLBIN_PENDING_PREFIX) {
+                if r.verdict_reason.starts_with("lolbin:") {
+                    // Decided once its lookup settled: it stays decided.
+                    cr = crate::core::models::ClassifyResult::with_reason(Classification::Foe, r.verdict_reason.clone());
+                } else if self.lolbin_pending.len() < 128 && !self.lolbin_pending.iter().any(|p| p.key == r.key) {
+                    self.lolbin_pending.push(LolbinPending {
+                        key: r.key.clone(), pid: r.pid, name: r.process_name.clone(), first_seen: r.first_seen,
+                    });
+                }
+            }
+            let r = &self.records[i];
+            // IOC feeds: the program's file hash, or the name behind the address.
+            if cr.classification != Classification::Foe && self.ioc.total() > 0 {
+                let hash_hit = self.exe_hash_cache.get(&r.process_path).cloned().flatten()
+                    .filter(|h| self.ioc.hash_hit(h))
+                    .map(|h| format!("ioc: binary sha256 {}\u{2026}", &h[..h.len().min(16)]));
+                let domain_hit = self.dns_cache.get(ip).filter(|h| !h.is_empty() && self.ioc.domain_hit(h))
+                    .map(|h| format!("ioc: domain {}", h));
+                if let Some(reason) = hash_hit.or(domain_hit) {
+                    cr = crate::core::models::ClassifyResult::with_reason(Classification::Foe, reason);
+                    cr.is_intel_hit = true;
+                }
+            }
+            if cr.classification != Classification::Foe {
+                if let Some(icr) = self.tracker.check_process_integrity(&r.process_name, r.signed, &r.spawn_chain) { cr = icr; }
+            }
+            if cr.classification != Classification::Foe {
+                if let Some((icr, _)) = self.inherited_policy(&r.process_name, &r.spawn_chain, ip, r.key.remote_port) { cr = icr; }
+            }
+            if cr.classification == Classification::Friend && cr.reason == FRIEND_PROCESS_REASON
+                && (r.sig_pending || r.process_path.is_empty()
+                    || !self.program_trust_ok(&r.process_name, &r.process_path, r.signed, &r.signer)) {
+                cr = crate::core::models::ClassifyResult::with_reason(Classification::Unknown,
+                    if r.sig_pending { FRIEND_PROCESS_PENDING } else { FRIEND_PROCESS_MISMATCH });
+            }
+            if cr.classification != Classification::Foe {
+                if let Some(asn) = self.tracker.threat_intel.as_deref().and_then(|t| t.asn_drop_hit(&r.geo.asn)) {
+                    cr = crate::core::models::ClassifyResult::with_reason(Classification::Foe, format!("asn-drop: AS{} on Spamhaus DROP", asn));
+                    cr.is_intel_hit = true;
+                }
+            }
+            if cr.classification == Classification::Foe { worst = Classification::Foe; }
+            else if cr.classification == Classification::Friend && worst == Classification::Unknown { worst = Classification::Friend; }
+            let r = &mut self.records[i];
+            r.classification = cr.classification;
+            r.verdict_reason = cr.reason;
+            r.intel_hit = cr.is_intel_hit;
+        }
+        // The evidence (and Routine) follow the new verdict.
+        for &i in &judged { self.assess_record(i, now); }
+        // Nothing live to judge: the log keeps the verdicts it had.
+        if !judged.is_empty() { self.conn_log.reclassify(ip, worst); }
+    }
+
     // ── Sparkline tick ─────────────────────────────────────────────
 
     /// A new set of TCP listeners from the sniffer: name their programs once
@@ -7428,6 +12124,7 @@ impl ThoughtSlayerApp {
             }
             self.services.observe(pid, now);
         }
+        for x in &l { self.services.observe_socket((x.pid, false, x.local_port)); }
         self.listeners = l;
         self.exposure_cache = None;
     }
@@ -7519,7 +12216,7 @@ impl ThoughtSlayerApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = if self.exposure_show_local { format!("HIDE THIS-PC-ONLY ({})", local_n) }
                             else { format!("SHOW THIS-PC-ONLY ({})", local_n) };
-                if ui.add(egui::Button::new(egui::RichText::new(label).monospace().size(10.0).color(theme::COLOR_TEXT_DIM))
+                if ui.add(egui::Button::new(egui::RichText::new(label).monospace().size(theme::FS_SM).color(theme::COLOR_TEXT_DIM))
                     .fill(egui::Color32::from_rgb(15, 15, 15))
                     .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(50, 45, 30))))
                     .on_hover_text("Ports only programs on this computer can reach (127.0.0.1 / ::1)")
@@ -7680,6 +12377,7 @@ impl ThoughtSlayerApp {
         let mut door_request: Option<Action> = None;
         let icons = &mut self.table.icons;
         let services = &self.table.services;
+        let socket_svcs = &self.table.socket_svcs;
         DataGrid::new("exposure_grid", &cols).show(ui, &heights,
             |i| { use std::hash::{Hash, Hasher};
                   let d = rows[i];
@@ -7725,7 +12423,9 @@ impl ThoughtSlayerApp {
                     }
                 }
                 c3.min.x += 20.0;
-                let svc = services.get(&d.pid).map(|s| s.label.clone()).unwrap_or_default();
+                // The service Windows says holds this door, else the process's.
+                let svc = socket_svcs.get(&(d.pid, !d.tcp, d.port)).cloned()
+                    .or_else(|| services.get(&d.pid).map(|s| s.label.clone())).unwrap_or_default();
                 let unnamed = crate::core::process_resolver::is_placeholder_name(&d.name);
                 let text = match (unnamed, svc.is_empty()) {
                     (true, false) => format!("{}  (service)", svc),
@@ -7861,17 +12561,20 @@ impl ThoughtSlayerApp {
         for p in pending {
             let host = self.host_behind(&p.key.remote_addr);
             let settled = now - p.first_seen >= evidence::DNS_SETTLE_SECS;
+            // Which source called the address Microsoft's (evidence for the row).
+            let by = self.tracker.microsoft_source(&p.key.remote_addr, &|a| self.geo.asn_number(a))
+                .map(|b| format!(" ({})", b)).unwrap_or_default();
             let (foe, reason) = match (lolbin_destination(host.as_deref()), host.as_deref()) {
                 (LolbinDest::Explained(what), Some(h)) => (false, format!("{} reached {} ({})", p.name, h, what)),
                 (LolbinDest::CustomerHosted(what), Some(h)) => (true, format!(
                     "lolbin: {} fetched from {} \u{2014} {}, where anyone can host files", p.name, h, what)),
                 (_, Some(h)) => (true, format!(
-                    "lolbin: {} fetched from {} \u{2014} hosted on Microsoft's cloud, not a Microsoft service", p.name, h)),
+                    "lolbin: {} fetched from {} \u{2014} hosted on Microsoft's cloud{}, not a Microsoft service", p.name, h, by)),
                 (_, None) if !settled => { self.lolbin_pending.push(p); continue; }
-                (_, None) if self.etw.is_available() && self.dns_prov.watched_at(p.first_seen, now) => (true, format!(
-                    "lolbin: {} reached a Microsoft-cloud address nothing looked up \u{2014} Azure rents servers to anyone", p.name)),
+                (_, None) if self.etw.dns_on() && self.dns_prov.watched_at(p.first_seen, now) => (true, format!(
+                    "lolbin: {} reached a Microsoft-cloud address{} nothing looked up \u{2014} Azure rents servers to anyone", p.name, by)),
                 (_, None) => (false, format!(
-                    "{} reached Microsoft's cloud \u{2014} which service couldn't be checked (name lookups not visible)", p.name)),
+                    "{} reached Microsoft's cloud{} \u{2014} which service couldn't be checked (name lookups not visible)", p.name, by)),
             };
             let idx = self.record_map.get(&p.key).copied().filter(|&i| i < self.records.len());
             if let Some(i) = idx {
@@ -8076,10 +12779,11 @@ impl ThoughtSlayerApp {
         }
         sound::play_foe_alert();
         self.remote_banners.retain(|b| b.tool != tool);
+        // At most four: the oldest makes room (truncating after the push cut the new one).
+        while self.remote_banners.len() >= 4 { self.remote_banners.remove(0); }
         self.remote_banners.push(RemoteBanner {
             tool, label: t.label, name: prog, path, publisher, evidence, live: true, since: started, shown_at: now, reason, note: None,
         });
-        self.remote_banners.truncate(4);
     }
 
     /// END IT: freeze every process of the tool (until you thaw it — an
@@ -8250,26 +12954,70 @@ impl ThoughtSlayerApp {
                 continue;
             }
             let Some(file) = crate::core::secrets_watch::classify_secret(&dos) else { continue };
-            let opener = self.secrets_opener(ev.pid, ev.image.as_deref().unwrap_or(""), now);
-            self.secrets.observe(file, opener, now);
+            // Its own start event names it best (in stream order, so a reused
+            // PID can't be mistaken for it); else the program read at the open.
+            let image = ev.started.as_deref().and_then(|nt| crate::core::secrets_watch::nt_to_dos(nt, &self.device_map))
+                .or_else(|| ev.image.clone()).unwrap_or_default();
+            let mut opener = self.secrets_opener(ev.pid, &image, now);
+            // Which code inside it opened the store (BATCH4 P-3).
+            opener.thread = ev.thread.as_ref().map(|t| match t {
+                crate::core::etw::FileThread::Code(v) => crate::core::secrets_watch::ThreadOrigin::Code(v.clone()),
+                crate::core::etw::FileThread::LoadLibrary(n) => crate::core::secrets_watch::ThreadOrigin::LoadLibrary(n),
+                crate::core::etw::FileThread::Gone => crate::core::secrets_watch::ThreadOrigin::Gone,
+                crate::core::etw::FileThread::Module(nt) => {
+                    let path = crate::core::secrets_watch::nt_to_dos(nt, &self.device_map).unwrap_or_else(|| nt.clone());
+                    let class = Some(self.identity.classify(&path));
+                    let signed = self.module_signed(&path, class);
+                    crate::core::secrets_watch::ThreadOrigin::Module { path, class, signed }
+                }
+            });
+            self.secrets.observe(file, opener, now, crate::core::etw::details_only(ev.options, ev.share));
         }
         if self.secrets.pending() == 0 { return; }
         let mut bursts = std::mem::take(&mut self.secrets);
-        let findings = bursts.due(now, |o| self.secrets_opener(o.pid, &o.path.clone(), now));
+        let findings = bursts.due(now, |o| {
+            let mut n = self.secrets_opener(o.pid, &o.path.clone(), now);
+            // The opening thread's module signature may have landed meanwhile.
+            n.thread = o.thread.clone().map(|t| match t {
+                crate::core::secrets_watch::ThreadOrigin::Module { path, class, signed: None } => {
+                    let signed = self.module_signed(&path, class);
+                    crate::core::secrets_watch::ThreadOrigin::Module { path, class, signed }
+                }
+                t => t,
+            });
+            n
+        });
         self.secrets = bursts;
         for f in findings { self.raise_browser_secrets(f, now); }
+    }
+
+    /// A thread-start module's signature, for one in a folder any program can
+    /// write to (asked for if not known yet; elsewhere it isn't needed).
+    fn module_signed(&mut self, path: &str, class: Option<crate::core::identity::PathClass>) -> Option<bool> {
+        // A Windows-folder module passes only once its signature is verified (BATCH4 audit #2).
+        if !class.map_or(false, |c| c.user_writable() || c == crate::core::identity::PathClass::System) { return None; }
+        match self.resolver.cached_signing(path) {
+            Some((s, _)) => Some(s),
+            None => {
+                // A Windows-folder module jumps the queue: at startup it would
+                // wait behind every program seen, and time out as "unverified" (R2).
+                if class == Some(crate::core::identity::PathClass::System) { self.file_intel.request_urgent(path); }
+                else { self.file_intel.request(path, false); }
+                None
+            }
+        }
     }
 
     /// What's known about the program behind a file open: its file, signature
     /// (verification requested if missing), folder, download mark, identity
     /// and whether you have a rule for it.
     fn secrets_opener(&mut self, pid: u32, image: &str, now: f64) -> crate::core::secrets_watch::Opener {
-        let (name, path) = if !image.is_empty() {
-            (identity::exe_name(image), image.to_string())
-        } else {
-            let (n, p) = self.resolver.resolve(pid);
-            if crate::core::process_resolver::is_placeholder_name(&n) { (String::new(), String::new()) } else { (n, p) }
-        };
+        // Never looked up by PID: by the time ETW delivers the open (or the
+        // burst is judged) Windows may have given that PID to another program,
+        // which would then be cleared or accused in the stealer's place.
+        // Without a name from the open itself or its start event, it stays unnamed.
+        let (name, path) = if !image.is_empty() { (identity::exe_name(image), image.to_string()) }
+                           else { (String::new(), String::new()) };
         let signing = if path.is_empty() { None } else {
             match self.resolver.cached_signing(&path) {
                 Some(s) => Some(s),
@@ -8283,16 +13031,21 @@ impl ThoughtSlayerApp {
         crate::core::secrets_watch::Opener {
             pid, name, class: (!path.is_empty()).then(|| self.identity.classify(&path)),
             fresh_download: !path.is_empty() && self.fresh_download(&path, now),
-            path, signed, publisher, impostor, tuned,
+            path, signed, publisher, impostor, tuned, thread: None,
         }
     }
 
-    /// A program other than the browser read its secret stores. Until the
-    /// §0.3 survey of this machine is recorded, findings stay on the signal
-    /// bus (correlation, INCIDENTS) without an alert of their own.
+    /// A program other than the browser read its secret stores: an alert
+    /// (§0.3 survey recorded 2026-10-29 — in 10 minutes of normal use only the
+    /// browsers opened them). A toast at 75+ (unsigned, user folder, fresh
+    /// download, impostor), a sound at 80+; a signed third party (a password
+    /// manager importing) is a warning line only.
     fn raise_browser_secrets(&mut self, f: crate::core::secrets_watch::Finding, now: f64) {
+        // Same PID *and* the same program file: an exited opener's PID may
+        // belong to another program by now.
         let online = self.records.iter()
-            .filter(|r| r.pid == f.pid && f.pid > 4 && !r.inbound && !r.key.remote_addr.is_empty()
+            .filter(|r| r.pid == f.pid && f.pid > 4 && !f.path.is_empty() && r.process_path.eq_ignore_ascii_case(&f.path)
+                && !r.inbound && !r.key.remote_addr.is_empty()
                 && !crate::utils::net::is_local_ip(&r.key.remote_addr))
             .map(|r| r.key.remote_addr.clone()).next();
         let (severity, detail) = match &online {
@@ -8300,8 +13053,20 @@ impl ThoughtSlayerApp {
             None => (f.severity, f.detail.clone()),
         };
         let prog = if f.program.is_empty() { "unknown".to_string() } else { f.program.clone() };
-        let sig = SecuritySignal::new(now, f.pid, prog, online, SignalKind::BrowserSecrets, severity, detail);
-        self.record_signal(sig);
+        let sig = SecuritySignal::new(now, f.pid, prog.clone(), online, SignalKind::BrowserSecrets, severity, detail);
+        // Only a look at the files' details (Explorer, Get-Item…): a signed
+        // program's stays on the signal bus; anything worse is an alert line,
+        // without toast or sound — it may not have read anything.
+        if f.details_only {
+            if severity >= 75 { self.emit_signal(sig); } else { self.record_signal(sig); }
+            return;
+        }
+        self.emit_signal(sig);
+        if severity >= 75 {
+            let who = if f.program.is_empty() { "an unnamed program" } else { prog.as_str() };
+            self.push_toast(format!("\u{26A0} BROWSER-SECRETS: {} read {}", who, f.what), theme::COLOR_FOE, now);
+        }
+        if severity >= 80 { sound::play_foe_alert(); }
     }
 
     // ── IS MY COMPUTER OK? (U1) ───────────────────────────────────
@@ -8351,7 +13116,7 @@ impl ThoughtSlayerApp {
             .filter(|(_, r)| r.last_session > from).map(|(t, r)| (t.label.to_string(), r.last_session)).collect();
         let inputs = CheckInputs {
             now, last: self.last_check.last.clone(),
-            elevated: self.is_elevated, etw: self.etw.is_available(), file_watch: self.file_mon.is_available(),
+            elevated: self.is_elevated, etw: self.etw.dns_on(), etw_bytes: self.etw.bytes_on(), file_watch: self.file_mon.is_available(),
             intel_lists: self.tracker.blocklist_entries(),
             intel_stale: self.tracker.threat_intel.as_deref().and_then(|t| t.oldest_file_age_days()).map_or(false, |d| d > 30.0),
             foes: self.records.iter().filter(|r| r.classification == Classification::Foe).count(),
@@ -8462,12 +13227,26 @@ impl ThoughtSlayerApp {
     /// Clipboard bursts → the swap gate → banner + alert. The full address is
     /// never kept past the swap window (or 60 s on a banner, for copy-back).
     fn drain_clipboard(&mut self, now: f64) {
+        for trap in self.clip_watch.drain_traps() { self.raise_paste_trap(trap, now); }
+        self.drain_muzzled(now);
         for ev in self.clip_watch.drain() {
             if let Some(f) = self.clip_guard.observe(ev) { self.raise_clipper(f, now); }
         }
         self.clip_guard.expire(now);
         for b in self.clip_banners.iter_mut() {
             if now - b.shown_at > crate::core::clipboard_guard::RESTORE_SECS { b.original = None; }
+        }
+    }
+
+    /// Security software a Windows filter cuts off (I-3).
+    fn drain_muzzled(&mut self, now: f64) {
+        for m in self.muzzle_watch.drain() {
+            let publisher = String::new();
+            let quiet = self.tuning.rule_for(SignalKind::Muzzled.tag(), &m.program, &publisher, now).is_some();
+            self.emit_signal(SecuritySignal::new(now, 0, m.program.clone(), None, SignalKind::Muzzled, m.severity(), m.detail()));
+            if quiet { continue; }
+            sound::play_foe_alert();
+            self.push_toast(format!("\u{26A0} MUZZLED: {} is cut off from the network", m.product), theme::COLOR_FOE, now);
         }
     }
 
@@ -8495,11 +13274,79 @@ impl ThoughtSlayerApp {
         if quiet { return; }
         sound::play_foe_alert();
         self.clip_banners.retain(|b| b.writer_pid != f.writer_pid);
+        // At most three: the oldest makes room (truncating after the push cut the new one).
+        while self.clip_banners.len() >= 3 { self.clip_banners.remove(0); }
         self.clip_banners.push(ClipBanner {
             kind: f.kind.label(), from: f.from.clone(), to: f.to.clone(), original: f.original.clone(),
             writer_pid: f.writer_pid, name, path: f.writer_path.clone(), publisher, shown_at: now, note: None,
         });
-        self.clip_banners.truncate(3);
+    }
+
+    /// A browser put a paste trap on the clipboard: alert, a banner, and the
+    /// window comes forward, because you are in the browser about to paste.
+    fn raise_paste_trap(&mut self, t: crate::core::clipboard_guard::PasteTrap, now: f64) {
+        let path = if t.writer.path.is_empty() { &t.writer.foreground_path } else { &t.writer.path };
+        let name = if path.is_empty() { "your browser".to_string() } else { identity::exe_name(path) };
+        let publisher = self.resolver.cached_signing(path).map_or_else(String::new, |(ok, p)| if ok { p } else { String::new() });
+        let quiet = self.tuning.rule_for(SignalKind::PasteTrap.tag(), &name, &publisher, now).is_some();
+        let pid = if t.writer.pid != 0 { t.writer.pid } else { t.writer.foreground_pid };
+        let detail = format!("PASTE-TRAP: {} put a command on your clipboard that {} \u{2014} don't paste it into Run, a terminal or the address bar", name, t.does);
+        self.emit_signal(SecuritySignal::new(now, pid, name.clone(), None, SignalKind::PasteTrap, 80, detail));
+        if quiet { return; }
+        sound::play_foe_alert();
+        self.paste_banner = Some(PasteBanner { does: t.does, name, hash: t.hash, shown_at: t.at, note: None });
+        self.pending_show_window = true;
+        // The window is raised by the next frame.
+        crate::utils::wake::wake();
+    }
+
+    /// The paste-trap banner: what the page did, and clearing the clipboard.
+    fn show_paste_banner(&mut self, ctx: &egui::Context) {
+        let Some(b) = self.paste_banner.clone() else { return };
+        let (mut clear, mut explain, mut hide) = (false, false, false);
+        egui::TopBottomPanel::top("paste_trap_banner")
+            .frame(egui::Frame::default().fill(theme::COLOR_FOE_BG).inner_margin(egui::Margin { left: 8.0, right: 10.0, top: 5.0, bottom: 6.0 }))
+            .show(ctx, |ui| {
+                let row = ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("\u{26A0} DON'T PASTE THAT").monospace().strong().size(theme::FS_LG).color(theme::SEV_CRITICAL));
+                            ui.label(egui::RichText::new(format!("{} \u{00B7} {}", fmt_hms(b.shown_at), b.name)).monospace().size(theme::FS_XS).color(theme::COLOR_GOLD_DIM));
+                        });
+                        ui.label(egui::RichText::new(format!("A web page put a command on your clipboard that {}. A page that asks you to paste it into Run, \
+                                                              a terminal or the address bar is asking you to install something on this PC.", b.does))
+                            .size(theme::FS_MD).color(theme::COLOR_TEXT));
+                        ui.horizontal(|ui| {
+                            if b.note.as_ref().map_or(true, |(_, ok)| !*ok) {
+                                if ui.add(egui::Button::new(egui::RichText::new("CLEAR THE CLIPBOARD").monospace().strong()
+                                    .size(theme::FS_SM).color(theme::HAZARD_DARK)).fill(theme::HAZARD_YELLOW).min_size(egui::vec2(0.0, 20.0)))
+                                    .on_hover_text("Empties the clipboard, only if it still holds that command.")
+                                    .clicked() { clear = true; }
+                            }
+                            if ui.add(egui::Button::new(egui::RichText::new("WHAT IS THIS?").monospace().size(theme::FS_SM)
+                                .color(theme::COLOR_GOLD)).frame(false)).clicked() { explain = true; }
+                            if let Some((msg, ok)) = &b.note {
+                                ui.label(egui::RichText::new(msg).monospace().size(theme::FS_XS)
+                                    .color(if *ok { theme::COLOR_FROZEN } else { theme::SEV_HIGH }));
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(egui::Button::new(egui::RichText::new("\u{00D7}").size(theme::FS_LG).color(theme::COLOR_TEXT_DIM)).frame(false))
+                                    .on_hover_text("Hide this banner (you copied it on purpose). The alert stays in ACTIONS.").clicked() { hide = true; }
+                            });
+                        });
+                    });
+                });
+                let r = row.response.rect;
+                crate::ui::crt::paint_hazard_tape(ui.painter(),
+                    egui::Rect::from_min_max(r.left_top(), egui::pos2(r.left() + 14.0, r.bottom())));
+            });
+        if clear {
+            let (note, gone) = crate::core::clipboard_guard::clear_if_still(b.hash).words();
+            if let Some(p) = self.paste_banner.as_mut() { p.note = Some((note.into(), gone)); }
+        }
+        if explain { self.explain("paste-trap"); }
+        if hide { self.paste_banner = None; }
     }
 
     /// The clipper banner: what happened, in plain words, and the three
@@ -8643,6 +13490,7 @@ impl ThoughtSlayerApp {
                 visible_window: !window_titles(pid).is_empty(),
                 input_ago: crate::core::intent::last_input(pid, &name).map(|t| (now - t).max(0.0)),
                 upload,
+                installed: { let c = self.identity.classify(&path); !c.user_writable() && c != crate::core::identity::PathClass::Unknown },
             };
             let Some((severity, why)) = crate::core::capture_watch::judge(&case) else { continue };
             if self.capture_reported.len() > 256 { self.capture_reported.clear(); }
@@ -8654,8 +13502,11 @@ impl ThoughtSlayerApp {
             let ip = self.records.iter().find(|r| r.pid == pid && !r.inbound && !r.key.remote_addr.is_empty()
                 && !crate::utils::net::is_local_ip(&r.key.remote_addr)).map(|r| r.key.remote_addr.clone());
             self.emit_signal(SecuritySignal::new(now, pid, name.clone(), ip, SignalKind::CaptureUpload, severity, detail));
-            self.push_toast(format!("\u{26A0} LISTENING: {} is using the {} and sending data", name, what), theme::COLOR_FOE, now);
-            sound::play_foe_alert();
+            // A signed call app's (severity 40) is recorded, not toasted (3 AM test).
+            if severity >= 60 {
+                self.push_toast(format!("\u{26A0} LISTENING: {} is using the {} and sending data", name, what), theme::COLOR_FOE, now);
+                sound::play_foe_alert(); // with the toast only: the recorded-not-toasted case stays silent
+            }
         }
     }
 
@@ -8669,11 +13520,18 @@ impl ThoughtSlayerApp {
         if let Some(snap) = self.persist_watch.drain() {
             let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
             for e in self.persist_base.apply(&snap.entries, snap.view) {
+                // Over 1 MB: named with its own reason, never parsed as a program.
+                if let Some(line) = ps::too_long_note(&e) {
+                    self.firsts.note(FirstKind::Startup, format!("start|{}", e.key()), line, now);
+                    continue;
+                }
                 let target = ps::parse_command(&e.data, &sys, |n| std::env::var(n).ok());
                 let exe = identity::exe_name(&target.exe);
                 let what = if exe.is_empty() { e.name.clone() } else { exe.clone() };
                 self.firsts.note(FirstKind::Startup, format!("start|{}|{}", what, e.key()),
                     format!("{} was set to start with Windows ({})", what, e.loc.label()), now);
+                // The task the user just asked this app to make: noted, not judged.
+                if self.autostart_asked && crate::core::autostart::is_own_entry(&e, &self.own_exe) { continue; }
                 if target.exe.is_empty() { continue; } // an unresolvable shortcut: noted, not judged
                 if self.persist_pending.len() >= 64 { self.persist_pending.remove(0); }
                 self.persist_pending.push(PersistPending { entry: e, target, appeared: now });
@@ -8692,7 +13550,11 @@ impl ThoughtSlayerApp {
             if t.payload.is_none() { t.payload = p.entry.dll.clone(); }
             let why = ps::interesting(&t, &exe_facts, payload_facts.as_ref());
             if why.is_empty() { continue; }
-            match self.public_contact(&p.target.exe, p.appeared) {
+            // The program itself, or what it starts (cmd /c certutil …).
+            let contact = self.public_contact(&p.target.exe, p.appeared)
+                .or_else(|| p.target.runner.as_deref().and_then(|r| self.public_contact(r, p.appeared)))
+                .or_else(|| p.target.payload.as_deref().and_then(|pl| self.public_contact(pl, p.appeared)));
+            match contact {
                 Some((ip, at)) => self.raise_persist(&p, &exe_facts, why, ip, at, now),
                 None if now - p.appeared < ps::JOIN_SECS => self.persist_pending.push(p),
                 None => {}
@@ -8746,8 +13608,12 @@ impl ThoughtSlayerApp {
         let when = if (contact - p.appeared).abs() < 60.0 { "within a minute of it".to_string() }
                    else if contact >= p.appeared { format!("{} min after", mins) } else { format!("{} min before", mins) };
         let data: String = p.entry.data.chars().take(160).collect();
-        let detail = format!("PERSIST+NET: {} was set to start with Windows in {} (\"{}\" = {}) and reached the internet {} ({}) \u{2014} {} [{}]",
-            exe, p.entry.loc.label(), p.entry.name, data, when, dest, why.join(", "), p.entry.loc.technique());
+        // The alert already leads with PERSIST+NET's technique (Run keys);
+        // a service or task names its own.
+        let tech = p.entry.loc.technique();
+        let tech = if tech == SignalKind::PersistNet.attack_technique() { String::new() } else { format!(" [{}]", tech) };
+        let detail = format!("PERSIST+NET: {} was set to start with Windows in {} (\"{}\" = {}) and reached the internet {} ({}) \u{2014} {}{}",
+            exe, p.entry.loc.label(), p.entry.name, data, when, dest, why.join(", "), tech);
         let pid = self.records.iter().find(|r| r.process_path.eq_ignore_ascii_case(&p.target.exe)).map(|r| r.pid).unwrap_or(0);
         self.emit_signal(SecuritySignal::new(now, pid, exe.clone(), Some(ip), SignalKind::PersistNet, severity, detail));
         self.push_toast(format!("\u{26A0} PERSIST+NET: {} starts with Windows and called out", exe), theme::COLOR_FOE, now);
@@ -8839,61 +13705,68 @@ impl ThoughtSlayerApp {
         }
     }
 
-    // ── Action Center: timeline, consequence, thaw clock (U2–U4) ──
+    // ── Action Center: the thaw clock (U4) and the facts ──────────
 
-    /// Everything the open case's detail needs beyond the case itself.
-    fn case_extras(&mut self, case: &Case, now: f64) -> (Vec<ac::TimelineEvent>, Option<String>, Option<crate::ui::action_center::FreezeClock>) {
-        let alerts: Vec<(f64, u8, String)> = self.alert_events.iter().map(|(ts, tag, m)| (*ts, match tag {
-            AlertTag::Foe => 3, AlertTag::Honeypot => 2, AlertTag::Warn | AlertTag::Policy => 1, _ => 0 }, m.clone())).collect();
-        let history: Vec<(f64, String)> = self.action_history.recent().map(|r| (r.ts, r.what.clone())).collect();
-        let timeline = ac::case_timeline(&case.subject, &alerts, &history);
-        // U4: a frozen program's clock.
-        let freeze = case.subject.pids.iter().find_map(|p| self.freezer.get(*p))
+    /// A frozen program's clock, for its case.
+    fn case_freeze(&self, case: &Case) -> Option<crate::ui::action_center::FreezeClock> {
+        case.subject.pids.iter().find_map(|p| self.freezer.get(*p))
             .filter(|_| case.source == ac::CaseSource::Frozen)
-            .map(|f| crate::ui::action_center::FreezeClock { pid: f.pid, name: f.name.clone(), since: f.since, until: f.until });
-        // U3: only what is measurable right now.
-        let consequence = if let Some(f) = &freeze {
-            Some(match f.until { Some(u) => format!("it thaws by itself at {} and runs again.", crate::core::safety_check::when(u, now)),
-                                 None => "it stays paused until you thaw it.".to_string() })
-        } else {
-            let pids: std::collections::HashSet<u32> = case.subject.pids.iter().copied().filter(|&p| p > 4).collect();
-            let rows: Vec<&ConnectionRecord> = self.records.iter().filter(|r| pids.contains(&r.pid) && !r.inbound).collect();
-            let tx: u64 = rows.iter().map(|r| r.tx_bytes).sum();
-            // Sample the send rate over ≥ 3 s for this case.
-            let rate = match self.case_rate.take() {
-                Some((id, prev, at, r)) if id == case.id => {
-                    if now - at >= 3.0 {
-                        let r2 = (tx.saturating_sub(prev)) as f64 / (now - at);
-                        self.case_rate = Some((id, tx, now, Some(r2)));
-                        Some(r2)
-                    } else { self.case_rate = Some((id, prev, at, r)); r }
-                }
-                _ => { self.case_rate = Some((case.id.clone(), tx, now, None)); None }
-            };
-            let top = rows.iter().max_by_key(|r| r.tx_bytes).map(|r| {
-                self.dns_prov.host_of(&r.key.remote_addr).map(str::to_string)
-                    .or_else(|| self.dns_cache.get(&r.key.remote_addr).filter(|h| !h.is_empty()).cloned())
-                    .unwrap_or_else(|| r.key.remote_addr.clone())
-            });
-            let doors: Vec<(u16, &'static str)> = self.listeners.iter().filter(|l| pids.contains(&l.pid))
-                .map(|l| (l.local_port, crate::core::exposure::reach_of(&l.local_addr)))
-                .filter(|(_, r)| r.open_to_others()).map(|(p, r)| (p, r.label())).collect();
-            match (rate, top) {
-                (Some(r), Some(dest)) if r >= 1024.0 =>
-                    Some(format!("it keeps sending about {}/min to {}.", crate::utils::net::format_bytes(r * 60.0), dest)),
-                _ if !doors.is_empty() =>
-                    Some(format!("it stays reachable from other machines on TCP {} ({}).", doors[0].0, doors[0].1.to_ascii_lowercase())),
-                _ => None,
-            }
+            .map(|f| crate::ui::action_center::FreezeClock { pid: f.pid, name: f.name.clone(), since: f.since, until: f.until })
+    }
+
+    /// The case's facts, signed: the live connection's weighed evidence when
+    /// there is one (+ explains it, − counts against), else the case's own
+    /// lines, neutral.
+    fn case_evidence(&self, case: &Case) -> Vec<(i16, String)> {
+        let rec = match (&case.subject.ip, &case.subject.process) {
+            (Some(ip), Some(p)) => self.records.iter().find(|r| &r.key.remote_addr == ip && r.process_name.eq_ignore_ascii_case(p)),
+            (Some(ip), None) => self.records.iter().find(|r| &r.key.remote_addr == ip),
+            _ => None,
         };
-        (timeline, consequence, freeze)
+        let mut v: Vec<(i16, String)> = case.evidence.iter().map(|e| (0, e.clone())).collect();
+        if let Some(r) = rec.filter(|r| r.evidence.assessed) {
+            for f in r.evidence.factors.iter().take(6) {
+                if !v.iter().any(|(_, t)| t == &f.text) { v.push((f.weight, f.text.clone())); }
+            }
+            // Against first, then for, then the neutral lines.
+            v.sort_by_key(|(w, _)| match *w { w if w < 0 => 0, w if w > 0 => 1, _ => 2 });
+        }
+        v
     }
 
     /// Apply a finished service snapshot to the table (only when it changed).
     fn drain_services(&mut self, unix_now: f64) {
-        if self.services.drain(unix_now) { self.sync_table_services(); }
+        if self.services.drain(unix_now) {
+            self.sync_table_services();
+            // Sockets seen before their process was known to host several
+            // services: ask whose they are now (each once).
+            for r in &self.records {
+                self.services.observe_socket((r.pid, r.key.protocol == "UDP", r.key.local_port));
+            }
+            // A service's identity can change what its connections weigh.
+            let rows: Vec<usize> = self.records.iter().enumerate()
+                .filter(|(_, r)| !self.services.for_pid(r.pid).is_empty()).map(|(i, _)| i).collect();
+            for i in rows { self.assess_record(i, unix_now); }
+        }
         if let Some(e) = self.services.error.take() {
             log::warn!("service list unavailable: {}", e);
+        }
+    }
+
+    /// CONTESTED, loud (C7): a threat list names an address you marked
+    /// FRIEND. Your mark still decides its verdict; you are told once per
+    /// address and list update — with a toast, not only in the Action Center.
+    /// Only runs when the lists or your marks change (idle: one comparison).
+    fn check_contested(&mut self, now: f64) {
+        let key = (self.tracker.intel_generation(), self.tracker.friend_marks_token());
+        if key == self.contest_key { return; }
+        self.contest_key = key;
+        if self.contest_toasted.len() > 1024 { self.contest_toasted.clear(); }
+        for (ip, src) in self.tracker.contested_friends() {
+            if !self.contest_toasted.insert((ip.clone(), key.0)) { continue; }
+            let detail = format!("CONTESTED: {} is on {} \u{2014} you marked it FRIEND. Your mark still decides its verdict; check it in the Action Center (keep trusting it, or take the mark back)", ip, src);
+            self.emit_signal(SecuritySignal::new(now, 0, String::new(), Some(ip.clone()), SignalKind::IntelHit, 70, detail));
+            self.push_toast(format!("\u{26A0} {} is marked FRIEND, but {} lists it", ip, src), theme::COLOR_FOE, now);
         }
     }
 
@@ -8902,6 +13775,90 @@ impl ThoughtSlayerApp {
         self.table.services = self.services.map().iter()
             .map(|(&pid, v)| (pid, SvcInfo::from_services(v)))
             .collect();
+        self.table.socket_svcs = self.services.socket_tags().keys()
+            .filter_map(|&k| self.services.socket_service(k).map(|s| (k, if s.display.is_empty() { s.name } else { s.display })))
+            .collect();
+    }
+
+    /// The Windows service behind a connection's socket, with its identity
+    /// once read (None when the socket isn't a service's, or isn't known exactly).
+    fn service_of(&self, r: &ConnectionRecord) -> Option<(crate::core::services::Service, Option<&crate::core::service_identity::ServiceIdentity>)> {
+        let s = self.services.socket_service((r.pid, r.key.protocol == "UDP", r.key.local_port))?;
+        let id = self.services.identity(&s.name);
+        Some((s, id))
+    }
+
+    /// What the inspector, the MAP card and the case file say about the
+    /// Windows service behind a connection.
+    fn service_story(&self, r: &ConnectionRecord) -> Option<ServiceStory> {
+        use crate::core::service_identity as si;
+        let (s, id) = self.service_of(r)?;
+        let title = if s.display.is_empty() || s.display == s.name { s.name.clone() } else { format!("{} ({})", s.display, s.name) };
+        let mut facts: Vec<(&'static str, String)> = Vec::new();
+        let mut description = String::new();
+        let mut publisher = "checking\u{2026}".to_string();
+        match id {
+            Some(id) if id.error.is_none() => {
+                description = id.description.clone();
+                publisher = id.publisher_words();
+                if !id.code.is_empty() {
+                    facts.push(("Code", if id.dll.is_empty() { id.code.clone() } else { format!("{} (inside svchost)", id.code) }));
+                }
+                facts.push(("Publisher", publisher.clone()));
+                facts.push(("Runs as", si::account_words(&id.account)));
+                let st = si::start_words(id.start);
+                if !st.is_empty() { facts.push(("Starts", st.to_string())); }
+                if !id.group.is_empty() { facts.push(("Group", format!("svchost -k {}", id.group))); }
+            }
+            Some(id) => facts.push(("Details", format!("Windows didn't show its settings ({})", id.error.as_deref().unwrap_or("")))),
+            None => facts.push(("Publisher", publisher.clone())),
+        }
+        let udp = r.key.protocol == "UDP";
+        if let Some(why) = si::usual_port(&s.name, udp, r.key.local_port) {
+            facts.push(("This port", format!("{} {}: {}, this service's own port", if udp { "UDP" } else { "TCP" }, r.key.local_port, why)));
+        }
+        Some(ServiceStory { title, description, publisher, facts })
+    }
+
+    /// One line for a quiet period (no keyboard or mouse input) in which
+    /// programs went online: WARN naming what stands out, else INFO.
+    fn report_quiet(&mut self, q: crate::core::away::Quiet) {
+        use chrono::{Local, TimeZone};
+        let clock = |t: f64| Local.timestamp_opt(t as i64, 0).single().map(|d| d.format("%H:%M").to_string()).unwrap_or_default();
+        let mut notable: Vec<String> = Vec::new();
+        let mut usual: Vec<String> = Vec::new();
+        let mut unnamed = false;
+        for (name, w) in &q.programs {
+            // Only a settled verdict counts: an unchecked file isn't called unsigned.
+            let unsigned = !w.path.is_empty() && self.resolver.cached_signing(&w.path).map_or(false, |(s, _)| !s);
+            let sent: u64 = self.records.iter()
+                .filter(|r| r.process_name.eq_ignore_ascii_case(name) && r.first_seen >= q.from)
+                .map(|r| r.tx_bytes).sum();
+            let why = crate::core::away::why_notable(w, unsigned, sent);
+            // A program Windows wouldn't name can't be called usual: said apart.
+            if crate::core::process_resolver::is_placeholder_name(name) { unnamed = true; continue; }
+            if why.is_empty() { usual.push(name.clone()); }
+            else {
+                let to = w.nets.first().map(|n| format!(" \u{2192} {}", n)).unwrap_or_default();
+                notable.push(format!("{}{} ({})", name, to, why.join(", ")));
+            }
+        }
+        let unnamed_note = if unnamed { "; also a program that exited before Windows named it (not judged)" } else { "" };
+        let n = q.programs.len() + q.more as usize;
+        let head = format!("AWAY: while nobody used the keyboard or mouse ({}\u{2013}{}, {} min), {} program{} went online",
+            clock(q.from), clock(q.to), ((q.to - q.from) / 60.0).round() as u64, n, if n == 1 { "" } else { "s" });
+        let list = |v: &[String]| {
+            let mut s = v.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
+            if v.len() > 3 { s.push_str(&format!("; +{} more", v.len() - 3)); }
+            s
+        };
+        if !notable.is_empty() {
+            self.alerts.push(format!("{} \u{2014} worth a look: {}{}", head, list(&notable), unnamed_note), AlertTag::Warn);
+        } else if !usual.is_empty() {
+            self.alerts.push(format!("{} \u{2014} all usual: {}{}", head, list(&usual), unnamed_note), AlertTag::Info);
+        } else {
+            self.alerts.push(format!("{} \u{2014} only programs that exited before Windows named them (not judged)", head), AlertTag::Info);
+        }
     }
 
     fn tick_sparklines(&mut self, now: f64) {
@@ -8941,6 +13898,24 @@ impl ThoughtSlayerApp {
             .flat_map(|t| self.remote_meter.pids(t)).collect();
         self.remote_pids.retain(|pid, _| live_pids.contains(pid) || metered.contains(pid));
         self.remote_meter.prune(unix_now);
+        if self.preview_soak.is_some() {
+            self.soak_log_alerts();
+            self.soak_write_totals(unix_now);
+        }
+        // A frozen program that exited stops reading "Paused" (its jail stays to lift).
+        if !self.freezer.is_empty() { self.freezer.reconcile(ProcessResolver::process_start_unix, crate::core::containment::is_gone); }
+        // While nobody was at the keyboard: one line once input comes back.
+        if let Some((at, back)) = self.preview_replay {
+            if unix_now >= at { self.replay_at = Some(unix_now - back); self.preview_replay = None; }
+        }
+        let idle = match self.preview_away_until {
+            Some(until) if unix_now < until => Some(crate::core::away::AWAY_AFTER_SECS + 1.0),
+            Some(_) => Some(0.0),
+            None => crate::core::intent::idle_secs(),
+        };
+        if let Some(idle) = idle {
+            if let Some(q) = self.away.tick(unix_now, idle) { self.report_quiet(q); }
+        }
         // FREEZE auto-thaw (A1): warn a minute ahead, then thaw on time.
         for f in self.freezer.take_warnings(unix_now) {
             self.push_toast(format!("\u{2744} {} thaws in a minute \u{2014} freeze it again from ACTIONS to keep it paused", f.name),
@@ -9053,7 +14028,7 @@ impl ThoughtSlayerApp {
             ui.vertical_centered(|ui| {
                 ui.add_space(24.0);
                 ui.label(egui::RichText::new("CONNECTION LOG EMPTY")
-                    .monospace().size(12.0).color(theme::COLOR_TEXT_DIM));
+                    .monospace().size(theme::FS_MD).color(theme::COLOR_TEXT_DIM));
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new("Closed connections are recorded here as they end.")
                     .monospace().size(theme::FS_XS).color(theme::COLOR_TEXT_DIM));
@@ -9127,6 +14102,7 @@ impl ThoughtSlayerApp {
         let heights = vec![22.0_f32; view.len()];
         let fs = theme::FS_SM + 0.5;
         let dim = egui::Color32::from_rgb(140, 138, 128);
+        let session_start = self.session_start;
         DataGrid::new("log_grid_v2", &cols).show(ui, &heights,
             |i| entries[view[i]].entry_id,
             |ui, row| {
@@ -9150,11 +14126,18 @@ impl ThoughtSlayerApp {
                 grid::cell_text(&p, row.cell(4), &rp, dim, fs, true, false);
                 grid::cell_text(&p, row.cell(5), &e.local_port.to_string(), dim, fs, true, false);
                 grid::cell_text(&p, row.cell(6), &e.protocol, dim, fs, false, false);
-                let sc = if e.still_active { theme::state_color(&e.state) } else { theme::COLOR_TEXT_DIM };
-                let st = if e.still_active { e.state.clone() } else { format!("{} \u{2192} closed", e.state) };
+                // Open when ThoughtSlayer last quit: its end was never seen, so
+                // it is neither "live" nor known closed.
+                let live = e.still_active && e.timestamp >= session_start;
+                let sc = if live { theme::state_color(&e.state) } else { theme::COLOR_TEXT_DIM };
+                let st = if live { e.state.clone() }
+                         else if e.still_active { format!("{} \u{00B7} end not seen", e.state) }
+                         else { format!("{} \u{2192} closed", e.state) };
                 grid::cell_text(&p, row.cell(7), &st, sc, fs, false, false);
-                let dur = if e.still_active { "live".to_string() } else { crate::utils::net::format_duration(e.duration) };
-                grid::cell_text(&p, row.cell(8), &dur, if e.still_active { theme::P_PHOSPHOR } else { dim }, fs, true, false);
+                let dur = if live { "live".to_string() }
+                          else if e.still_active { "\u{2014}".to_string() }
+                          else { crate::utils::net::format_duration(e.duration) };
+                grid::cell_text(&p, row.cell(8), &dur, if live { theme::P_PHOSPHOR } else { dim }, fs, true, false);
 
                 let has_ip = !e.remote_addr.is_empty();
                 row.resp.context_menu(|ui| {
@@ -9199,7 +14182,7 @@ impl ThoughtSlayerApp {
                 }
                 LogAction::MarkUnknown(ip)  => {
                     self.tracker.mark_unknown(&ip);
-                    self.reclassify_ip(&ip, Classification::Unknown);
+                    self.rejudge_ip(&ip);
                     self.alerts.push(format!("Marked {} as UNKNOWN", ip), AlertTag::Info);
                 }
             }
@@ -9259,6 +14242,28 @@ impl ThoughtSlayerApp {
     /// Rebuild the map's endpoint snapshot at most twice a second: live remote
     /// peers from `records` (aggregated per IP, current classification) plus up
     /// to 300 recently-logged IPs that are no longer connected ("recent").
+    /// Whether a place shows on the map now: its verdict's chip is on, and it
+    /// was seen inside the time window (and the replay brush, if one is set).
+    fn map_shown_fn(&self, now: f64) -> impl Fn(&MapNode) -> bool {
+        let (foe, unk, rou, recent) = (self.map_show_foe, self.map_show_unk, self.map_show_rou, self.map_show_recent);
+        let window = map_window_secs(self.map_window);
+        let brush = self.map_brush;
+        move |n: &MapNode| {
+            let ok_kind = match n.cls {
+                Classification::Foe => foe,
+                Classification::Friend => true,
+                Classification::Unknown if n.live && n.routine => rou,
+                Classification::Unknown => unk,
+            };
+            if !ok_kind { return false; }
+            if let Some((a, b)) = brush { return n.last_seen >= a.min(b) && n.last_seen <= a.max(b); }
+            match window {
+                None => n.live,
+                Some(w) => n.live || (recent && n.last_seen >= now - w),
+            }
+        }
+    }
+
     fn refresh_map_nodes(&mut self, now: f64) {
         if now - self.map_nodes_at < 0.5 && self.map_nodes_at > 0.0 { return; }
         self.map_nodes_at = now;
@@ -9293,6 +14298,7 @@ impl ThoughtSlayerApp {
                     n.inbound |= live && r.inbound;
                     n.focused |= mine;
                     if mine && live { n.focus_conns += 1; }
+                    n.last_seen = n.last_seen.max(if live { now_unix_secs() } else { r.last_seen });
                 }
                 None => {
                     by_ip.insert(r.key.remote_addr.clone(), nodes.len());
@@ -9305,6 +14311,7 @@ impl ThoughtSlayerApp {
                         up_bps: 0.0, down_bps: 0.0,
                         inbound: live && r.inbound,
                         focused: mine, focus_conns: usize::from(mine && live), focus_bps: 0.0,
+                        last_seen: if live { now_unix_secs() } else { r.last_seen },
                     });
                 }
             }
@@ -9320,19 +14327,21 @@ impl ThoughtSlayerApp {
         }
 
         // Recently logged peers that are not currently connected.
-        let recent: Vec<(String, Classification, String)> = {
+        // (More of the log for the longer windows; still bounded.)
+        let cap = match self.map_window { 0 | 1 => 300, _ => 1500 };
+        let recent: Vec<(String, Classification, String, f64)> = {
             let mut seen = std::collections::HashSet::<&str>::new();
             let mut out = Vec::new();
             for e in self.conn_log.entries().iter().rev() {
-                if seen.len() >= 300 { break; }
+                if seen.len() >= cap { break; }
                 if e.remote_addr.is_empty() || !seen.insert(e.remote_addr.as_str()) { continue; }
                 if !by_ip.contains_key(&e.remote_addr) {
-                    out.push((e.remote_addr.clone(), e.classification, e.process_name.clone()));
+                    out.push((e.remote_addr.clone(), e.classification, e.process_name.clone(), e.timestamp + e.duration.max(0.0)));
                 }
             }
             out
         };
-        for (ip, cls, process) in recent {
+        for (ip, cls, process, seen_at) in recent {
             let geo = self.geo.lookup(&ip);
             if geo.latitude == 0.0 && geo.longitude == 0.0 { continue; }
             let focused = is_focus(&process);
@@ -9340,7 +14349,7 @@ impl ThoughtSlayerApp {
                 lat: geo.latitude as f32, lon: geo.longitude as f32, cls, ip, process,
                 org: geo.asn.clone(), country: geo.display(), live: false, conns: 0,
                 approx: geo.city.is_empty(), accuracy_km: geo.accuracy_km, routine: false, up_bps: 0.0, down_bps: 0.0,
-                inbound: false, focused, focus_conns: 0, focus_bps: 0.0,
+                inbound: false, focused, focus_conns: 0, focus_bps: 0.0, last_seen: seen_at,
             });
         }
         self.map_nodes = nodes;
@@ -9409,7 +14418,7 @@ impl ThoughtSlayerApp {
         // packets and pulses follow real bytes; a still map costs nothing.
         let mut animating = false;
 
-        let full_view = self.view == MainView::Map;
+
         let (view, resp) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         if view.width() < 40.0 || view.height() < 40.0 { return; }
 
@@ -9487,36 +14496,10 @@ impl ThoughtSlayerApp {
         let painter = ui.painter_at(view);
 
         // ── 1. Background + basemap ───────────────────────────────
-        painter.rect_filled(view, 0.0, egui::Color32::from_rgb(1, 2, 5));
-        painter.rect_filled(full_rect.intersect(view), 0.0, egui::Color32::from_rgb(2, 5, 11));
-        self.world_map.render(&painter, full_rect, egui::Color32::from_gray(215));
-
-        // ── 2. Graticule (15°) ────────────────────────────────────
-        {
-            let gc = egui::Color32::from_rgba_unmultiplied(40, 70, 105, 34);
-            let stroke = egui::Stroke::new(0.6_f32, gc);
-            let mut la = -75;
-            while la <= 75 {
-                let lat = la as f32;
-                if lat >= vis_lat.0 && lat <= vis_lat.1 {
-                    painter.line_segment([ll(lat, vis_lon.0.max(-180.0)), ll(lat, vis_lon.1.min(180.0))], stroke);
-                }
-                la += 15;
-            }
-            let mut lo = -165;
-            while lo <= 180 {
-                let lon = lo as f32;
-                if lon >= vis_lon.0 && lon <= vis_lon.1 {
-                    painter.line_segment([ll(vis_lat.1.min(85.0), lon), ll(vis_lat.0.max(-85.0), lon)], stroke);
-                }
-                lo += 15;
-            }
-            // The equator a touch brighter as an orientation cue.
-            if 0.0 >= vis_lat.0 && 0.0 <= vis_lat.1 {
-                painter.line_segment([ll(0.0, vis_lon.0.max(-180.0)), ll(0.0, vis_lon.1.min(180.0))],
-                    egui::Stroke::new(0.8_f32, egui::Color32::from_rgba_unmultiplied(60, 100, 140, 50)));
-            }
-        }
+        // The plate: warm black, the basemap engraved in gold phosphor.
+        painter.rect_filled(view, 0.0, theme::COLOR_BG);
+        painter.rect_filled(full_rect.intersect(view), 0.0, theme::COLOR_BG);
+        self.world_map.render(&painter, full_rect, egui::Color32::WHITE);
 
         // ── 3. Coastlines + borders (Natural Earth), culled + decimated ─
         // Rings whose precomputed lon/lat bbox misses the viewport are skipped
@@ -9541,12 +14524,12 @@ impl ThoughtSlayerApp {
                 if pts.len() >= 2 { painter.add(egui::Shape::line(pts, stroke)); }
             }
         };
-        let land_s = egui::Stroke::new(0.9_f32, egui::Color32::from_rgba_unmultiplied(70, 150, 105, 120));
+        let land_s = egui::Stroke::new(0.9_f32, egui::Color32::from_rgba_unmultiplied(220, 190, 90, 120));
         match &self.geo_lines {
             Some(rings) => {
                 if self.map_zoom >= 3.0 {
                     if let Some(fine) = &self.geo_lines10 {
-                        draw_rings(fine, egui::Stroke::new(0.7_f32, egui::Color32::from_rgba_unmultiplied(70, 150, 105, 110)));
+                        draw_rings(fine, egui::Stroke::new(0.7_f32, egui::Color32::from_rgba_unmultiplied(220, 190, 90, 100)));
                     }
                 }
                 draw_rings(rings, land_s);
@@ -9576,6 +14559,7 @@ impl ThoughtSlayerApp {
         // ── 4. Cluster endpoints in screen space ──────────────────
         let home = ll(self.home_lat, self.home_lon);
         let show_recent = self.map_show_recent;
+        let shown = self.map_shown_fn(unix_now);
         struct Cluster { sum: egui::Vec2, members: Vec<usize>, cls: Classification, live: usize, conns: usize,
                          routine: bool, up: f32, down: f32,
                          // U5: live inbound members. U7: the focused program's members, conns, bytes/s.
@@ -9585,7 +14569,7 @@ impl ThoughtSlayerApp {
             const CELL: f32 = 18.0;
             let mut cell_of: HashMap<(i32, i32), usize> = HashMap::new();
             for (i, n) in self.map_nodes.iter().enumerate() {
-                if !n.live && !show_recent { continue; }
+                if !shown(n) { continue; }
                 let p = ll(n.lat, n.lon);
                 if !view.expand(40.0).contains(p) { continue; }
                 let key = ((p.x / CELL).floor() as i32, (p.y / CELL).floor() as i32);
@@ -9613,9 +14597,9 @@ impl ThoughtSlayerApp {
         }
         let center_of = |c: &Cluster| (c.sum / c.members.len() as f32).to_pos2();
         let col_of = |cls: Classification| match cls {
-            Classification::Foe     => egui::Color32::from_rgb(235, 72, 72),
-            Classification::Friend  => egui::Color32::from_rgb(70, 212, 110),
-            Classification::Unknown => egui::Color32::from_rgb(214, 178, 84),
+            Classification::Foe     => theme::SEV_CRITICAL,
+            Classification::Friend  => theme::COLOR_FRIEND,
+            Classification::Unknown => theme::COLOR_UNKNOWN,
         };
         let with_a = |c: egui::Color32, a: u8| egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a);
         // U7: how much of a cluster shows while a program is in focus.
@@ -9642,7 +14626,7 @@ impl ThoughtSlayerApp {
         }
 
         // ── 6. Arcs HOME → cluster (one polyline per layer) ───────
-        let etw_on = self.etw.is_available();
+        let etw_on = self.etw.bytes_on();
         let show_arcs = self.map_show_arcs;
         for c in clusters.iter() {
             // U7: the focused program's arcs show even with ARCS off.
@@ -9735,8 +14719,30 @@ impl ThoughtSlayerApp {
             }
         }
 
+        // ── 6c. Threat pressure: red isobars around FOE places ────
+        // Like a storm front on a weather map: tight red rings that drift
+        // outward while a foe is live (frames only while one is).
+        {
+            let mut any = false;
+            for c in clusters.iter().filter(|c| self.map_show_pressure && c.cls == Classification::Foe && c.live > 0) {
+                any = true;
+                let pos = center_of(c);
+                let base = 14.0 + (c.conns as f32).ln_1p() * 4.0;
+                let drift = (now_t * 0.35) % 1.0;
+                for k in 0..5 {
+                    let t = (k as f32 + drift) / 5.0;
+                    let r = base * (1.0 + t * 3.2);
+                    let a = ((1.0 - t) * 150.0) as u8;
+                    painter.circle_stroke(pos, r, egui::Stroke::new(1.0 + (1.0 - t) * 0.8, egui::Color32::from_rgba_unmultiplied(255, 77, 77, a)));
+                }
+                painter.circle_filled(pos, base * 1.4, egui::Color32::from_rgba_unmultiplied(255, 60, 60, 22));
+            }
+            if any { ui.ctx().request_repaint_after(std::time::Duration::from_millis(66)); }
+        }
+
         // ── 7. Markers (+ hover / click / right-click) ───────────
-        let mut map_inspect:   Option<(String, String, egui::Pos2)> = None;
+        let map_inspect:   Option<(String, String, egui::Pos2)> = None;
+        let mut map_select:    Option<MapSel> = None;
         let mut map_menu_open: Option<MapMenuState> = None;
         let preview_pick = if self.preview_map_menu {
             clusters.iter().enumerate()
@@ -9864,8 +14870,33 @@ impl ThoughtSlayerApp {
                 }
             });
             if cresp.clicked() {
-                if n == 1 { map_inspect = Some((primary.ip.clone(), primary.process.clone(), pos)); }
-                else { zoom_to = Some(pos); }
+                map_select = Some(MapSel::Place(c.members.iter().map(|&mi| self.map_nodes[mi].ip.clone()).collect()));
+            }
+            if cresp.double_clicked() && n > 1 { zoom_to = Some(pos); }
+            // The selected place: a gold dashed ring.
+            if let Some(MapSel::Place(ips)) = &self.map_sel {
+                if c.members.iter().any(|&mi| ips.contains(&self.map_nodes[mi].ip)) {
+                    let rr = r + 7.0;
+                    for k in 0..16 {
+                        let a0 = k as f32 / 16.0 * std::f32::consts::TAU;
+                        let a1 = a0 + std::f32::consts::TAU / 32.0;
+                        painter.line_segment([pos + egui::vec2(a0.cos(), a0.sin()) * rr, pos + egui::vec2(a1.cos(), a1.sin()) * rr],
+                            egui::Stroke::new(1.4_f32, theme::COLOR_GOLD_BRIGHT));
+                    }
+                    // The picked address inside it: a gold tick on the ring
+                    // pointing at its own point, so you can see which one the
+                    // card describes.
+                    if n > 1 {
+                        if let Some(nd) = self.map_pick.as_ref()
+                            .and_then(|p| c.members.iter().map(|&mi| &self.map_nodes[mi]).find(|nd| nd.ip == p.ip)) {
+                            let at = ll(nd.lat, nd.lon);
+                            let dir = if (at - pos).length() > 0.5 { (at - pos).normalized() } else { egui::vec2(0.0, -1.0) };
+                            painter.line_segment([pos + dir * (rr - 3.0), pos + dir * (rr + 6.0)],
+                                egui::Stroke::new(2.4_f32, theme::COLOR_GOLD_BRIGHT));
+                            painter.circle_filled(pos + dir * (rr + 6.0), 2.4, theme::COLOR_GOLD_BRIGHT);
+                        }
+                    }
+                }
             }
             if cresp.secondary_clicked() || preview_pick == Some(ci) {
                 let members: Vec<&MapNode> = c.members.iter().map(|&mi| &self.map_nodes[mi]).collect();
@@ -9873,6 +14904,7 @@ impl ThoughtSlayerApp {
                 if !entries.is_empty() {
                     map_menu_open = Some(MapMenuState {
                         entries, total, endpoints: members.len(), selected: 0,
+                        ips: members.iter().map(|n| n.ip.clone()).collect(),
                         pos: cresp.interact_pointer_pos().unwrap_or(pos),
                     });
                 }
@@ -9883,18 +14915,35 @@ impl ThoughtSlayerApp {
         {
             let hp = if animating { (now_t * 1.9 % std::f32::consts::TAU).sin() * 0.5 + 0.5 } else { 0.35 };
             painter.circle_filled(home, 13.0 + hp * 7.0,
-                egui::Color32::from_rgba_unmultiplied(75, 210, 95, (22.0 * (1.0 - hp)) as u8));
+                egui::Color32::from_rgba_unmultiplied(240, 210, 100, (22.0 * (1.0 - hp)) as u8));
             painter.circle_stroke(home, 7.0,
-                egui::Stroke::new(1.2_f32, egui::Color32::from_rgba_unmultiplied(75, 185, 92, 160)));
+                egui::Stroke::new(1.2_f32, egui::Color32::from_rgba_unmultiplied(240, 210, 100, 170)));
             painter.circle_stroke(home, 4.5,
-                egui::Stroke::new(0.7_f32, egui::Color32::from_rgba_unmultiplied(100, 220, 110, 90)));
-            painter.circle_filled(home, 3.0, egui::Color32::from_rgb(175, 255, 185));
+                egui::Stroke::new(0.7_f32, egui::Color32::from_rgba_unmultiplied(240, 210, 100, 90)));
+            painter.circle_filled(home, 3.0, theme::COLOR_GOLD_BRIGHT);
             // Above the door notches when EXPOSURE is on (U5).
             let label_up = if doors.is_some() { 18.0 } else { 12.0 };
             painter.text(egui::pos2(home.x, home.y - label_up), egui::Align2::CENTER_BOTTOM, "HOME",
-                egui::FontId::monospace(theme::FS_XS), egui::Color32::from_rgb(110, 225, 120));
+                theme::strong(theme::FS_XS), theme::COLOR_GOLD_BRIGHT);
         }
         if animating { ui.ctx().request_repaint_after(std::time::Duration::from_millis(40)); }
+
+        // ── 8a. Your network: the devices on your LAN, round HOME ──
+        if self.map_show_lan && view.contains(home) {
+            let devs = self.lan.devices();
+            let n = devs.len().max(1);
+            let ring = 30.0;
+            for (i, d) in devs.iter().take(48).enumerate() {
+                let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * i as f32 / n.min(48) as f32;
+                let p = home + egui::vec2(a.cos(), a.sin()) * ring;
+                let (m, col) = if d.trusted { (theme::Mark::Friend, theme::COLOR_FRIEND) } else { (theme::Mark::Unknown, theme::COLOR_UNKNOWN) };
+                theme::paint_mark(&painter, p, 6.0, m, col);
+                let name = if !d.label.is_empty() { d.label.clone() } else if d.vendor != "unknown" { d.vendor.clone() } else { d.mac.clone() };
+                ui.interact(egui::Rect::from_center_size(p, egui::vec2(10.0, 10.0)), egui::Id::new(("map_lan", i)), egui::Sense::hover())
+                    .on_hover_text(format!("{} \u{00B7} {}\n{}", name, d.ip, if d.trusted { "trusted device" } else { "not marked as trusted" }));
+            }
+            painter.circle_stroke(home, ring, egui::Stroke::new(1.0_f32, theme::P_PHOSPHOR.gamma_multiply(0.18)));
+        }
 
         // ── 8b. Open doors as notches on HOME (U5) ────────────────
         // One notch per door other devices could knock on, coloured by how far
@@ -9956,156 +15005,53 @@ impl ThoughtSlayerApp {
             }
         }
 
-        // ── 9. Overlays: title, legend + layer toggles, controls ──
-        let plate = |r: egui::Rect| {
-            painter.rect_filled(r, 4.0, egui::Color32::from_rgba_unmultiplied(4, 6, 8, 205));
-            painter.rect_stroke(r, 4.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(70, 90, 70, 110)));
-        };
-        {
-            let r = egui::Rect::from_min_size(view.min + egui::vec2(8.0, 8.0), egui::vec2(292.0, 36.0));
-            plate(r);
-            painter.text(r.min + egui::vec2(10.0, 6.0), egui::Align2::LEFT_TOP, "GEO MAP \u{2014} LIVE WEAVE",
-                egui::FontId::monospace(theme::FS_SM + 0.5), theme::P_PHOSPHOR);
-            let sub = if self.world_map.is_ready() { "scroll/dbl-click zoom \u{2022} drag pan \u{2022} right-click" }
-                      else { "loading basemap\u{2026}" };
-            painter.text(r.min + egui::vec2(10.0, 21.0), egui::Align2::LEFT_TOP, sub,
-                egui::FontId::monospace(theme::FS_XS), egui::Color32::from_rgb(120, 130, 110));
-        }
-        let (mut foe_n, mut fri_n, mut unk_n, mut rtn_n, mut live_n) = (0, 0, 0, 0, 0);
-        for nd in &self.map_nodes {
-            if !nd.live && !show_recent { continue; }
-            match nd.cls {
-                Classification::Foe => foe_n += 1,
-                Classification::Friend => fri_n += 1,
-                Classification::Unknown if nd.live && nd.routine => rtn_n += 1,
-                Classification::Unknown => unk_n += 1,
-            }
-            if nd.live { live_n += 1; }
-        }
-        let recent_n = self.map_nodes.iter().filter(|n| !n.live).count();
-        let mut toggle: Option<u8> = None;
-        let mut pick_focus: Option<Option<String>> = None;
-        // What the layers that are on mean (U5, U6) — one line each.
+        // ── 9. Overlays: legend, the focused program, controls ────
+        // What the layers that are on mean (U5, U6) — one line each — and
+        // a nudge when the places data is old (addresses move over time).
         let mut extra: Vec<(String, egui::Color32)> = Vec::new();
         if doors.is_some() {
-            extra.push((format!("EXPOSURE  notch = open door ({}) \u{2022} colour = how far it reaches \u{2022} violet = inbound ({})",
-                doors_open, inbound_drawn), theme::COLOR_INBOUND));
-        }
-        // Where the places come from — with the credit the data's licence asks
-        // for, and a nudge when the data is old (addresses move over time).
-        if let Some(i) = self.geo.city_info() {
-            extra.push((format!("GEOIP  {} {}{}", i.name(), i.date(),
-                i.attribution().map_or(String::new(), |a| format!(" \u{00B7} {}", a))), theme::COLOR_TEXT_DIM));
-            let months = ((unix_now - i.built as f64) / (30.0 * 86_400.0)).floor();
-            if months >= 4.0 {
-                extra.push((format!("GEOIP data is {} months old \u{2014} some places may be off; update it in ACTIONS \u{2192} TOOLS", months),
-                    theme::SEV_MEDIUM));
-            }
+            extra.push((format!("notch on HOME = open door ({}) \u{00B7} violet = came in from outside ({})", doors_open, inbound_drawn), theme::COLOR_INBOUND));
         }
         if self.map_show_trails {
             let (places, fresh) = self.map_trails.counts(focus.as_deref());
-            extra.push((format!("24H  faint trail = last 24 h ({} place{}) \u{2022} bright = first time today ({})",
+            extra.push((format!("faint trail = last 24 h ({} place{}) \u{00B7} bright = first time today ({})",
                 places, if places == 1 { "" } else { "s" }, fresh), theme::COLOR_ROUTINE));
         }
-        {
-            let grow = 12.0 * extra.len() as f32;
-            let r = egui::Rect::from_min_size(egui::pos2(view.left() + 8.0, view.bottom() - 62.0 - grow), egui::vec2(500.0, 54.0 + grow));
-            plate(r);
-            for (i, (line, col)) in extra.iter().enumerate() {
-                painter.text(egui::pos2(r.left() + 10.0, r.top() + 36.0 + 12.0 * i as f32), egui::Align2::LEFT_TOP, line,
-                    egui::FontId::monospace(theme::FS_XS), *col);
-            }
-            let mut x = r.left() + 10.0;
-            for (label, n, dot) in [("FOE", foe_n, col_of(Classification::Foe)), ("UNEXPLAINED", unk_n, col_of(Classification::Unknown)),
-                                    ("ROUTINE", rtn_n, theme::COLOR_ROUTINE), ("FRIEND", fri_n, col_of(Classification::Friend))] {
-                painter.circle_filled(egui::pos2(x + 4.0, r.top() + 13.0), 4.0, dot);
-                let g = painter.layout_no_wrap(format!("{} {}", n, label), egui::FontId::monospace(theme::FS_XS), theme::COLOR_TEXT);
-                let w = g.size().x;
-                painter.galley(egui::pos2(x + 12.0, r.top() + 13.0 - g.size().y / 2.0), g, theme::COLOR_TEXT);
-                x += w + 26.0;
-            }
-            let approx_n = self.map_nodes.iter().filter(|n| n.approx && (n.live || show_recent)).count();
-            painter.text(egui::pos2(r.left() + 10.0, r.top() + 24.0), egui::Align2::LEFT_TOP,
-                format!("{} live \u{2022} {} recent \u{2022} {} \u{2248}country-only \u{2022} {:.1}\u{00D7}",
-                    live_n, recent_n, approx_n, self.map_zoom),
-                egui::FontId::monospace(theme::FS_XS), egui::Color32::from_rgb(130, 135, 120));
-            // Layer toggles.
-            let mut tx = r.left() + 10.0;
-            for (i, (label, on, tip)) in [
-                ("ARCS", self.map_show_arcs, ""), ("MESH", self.map_show_mesh, ""), ("RECENT", self.map_show_recent, ""),
-                ("EXPOSURE", self.map_show_exposure,
-                 "Open doors on this computer as notches on HOME (colour = how far they reach), and connections someone else opened as violet arcs into it"),
-                ("24H", self.map_show_trails,
-                 "Faint trails to everywhere programs went in the last 24 hours \u{2014} brighter where it was the first time today"),
-            ].into_iter().enumerate() {
-                let g = painter.layout_no_wrap(label.to_string(), egui::FontId::monospace(theme::FS_XS), theme::COLOR_TEXT);
-                let br = egui::Rect::from_min_size(egui::pos2(tx, r.bottom() - 17.0), egui::vec2(g.size().x + 12.0, 14.0));
-                let bresp = ui.interact(br, egui::Id::new(("map_layer", i)), egui::Sense::click());
-                let bresp = if tip.is_empty() { bresp } else { bresp.on_hover_text(tip) };
-                let (fg, bg) = if on { (egui::Color32::from_rgb(12, 14, 10), theme::P_PHOSPHOR) }
-                               else { (egui::Color32::from_rgb(140, 135, 110), egui::Color32::from_rgb(24, 24, 18)) };
-                painter.rect_filled(br, 3.0, if bresp.hovered() && !on { egui::Color32::from_rgb(40, 38, 26) } else { bg });
-                painter.galley_with_override_text_color(
-                    egui::pos2(br.left() + 6.0, br.center().y - g.size().y / 2.0), g, fg);
-                if bresp.clicked() { toggle = Some(i as u8); }
-                tx = br.right() + 6.0;
-            }
-            // U7: pick one program to show (the MONITOR program menu has the same).
-            {
-                let g = painter.layout_no_wrap("PROGRAM \u{25BE}".to_string(), egui::FontId::monospace(theme::FS_XS), theme::COLOR_TEXT);
-                let br = egui::Rect::from_min_size(egui::pos2(tx + 8.0, r.bottom() - 17.0), egui::vec2(g.size().x + 12.0, 14.0));
-                let bresp = ui.interact(br, egui::Id::new("map_focus_btn"), egui::Sense::click())
-                    .on_hover_text("Show one program on the map \u{2014} everything else dims");
-                let on = focusing;
-                let (fg, bg) = if on { (egui::Color32::from_rgb(12, 14, 10), theme::P_PHOSPHOR) }
-                               else { (egui::Color32::from_rgb(140, 135, 110), egui::Color32::from_rgb(24, 24, 18)) };
-                painter.rect_filled(br, 3.0, if bresp.hovered() && !on { egui::Color32::from_rgb(40, 38, 26) } else { bg });
-                painter.galley_with_override_text_color(
-                    egui::pos2(br.left() + 6.0, br.center().y - g.size().y / 2.0), g, fg);
-                let popup_id = egui::Id::new("map_focus_pick");
-                if bresp.clicked() { ui.memory_mut(|m| m.toggle_popup(popup_id)); }
-                // Preview only, once the map has something to list.
-                if self.preview_map_pick && self.map_nodes.iter().any(|n| n.live) {
-                    self.preview_map_pick = false;
-                    ui.memory_mut(|m| m.open_popup(popup_id));
-                }
-                if ui.memory(|m| m.is_popup_open(popup_id)) {
-                    // Programs on the map now, most connections first (named
-                    // programs only — "<exited>" and the like can't be shown).
-                    let mut progs: Vec<(String, usize)> = Vec::new();
-                    for n in self.map_nodes.iter().filter(|n| n.live && !n.process.is_empty()
-                        && !crate::core::process_resolver::is_placeholder_name(&n.process))
-                    {
-                        match progs.iter_mut().find(|p| p.0.eq_ignore_ascii_case(&n.process)) {
-                            Some(p) => p.1 += n.conns,
-                            None => progs.push((n.process.clone(), n.conns)),
-                        }
-                    }
-                    progs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase())));
-                    egui::popup::popup_above_or_below_widget(ui, popup_id, &bresp, egui::AboveOrBelow::Above,
-                        egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-                        ui.set_min_width(300.0);
-                        if focusing && ui.button(egui::RichText::new("Show every program").monospace().size(theme::FS_XS)).clicked() {
-                            pick_focus = Some(None);
-                        }
-                        if progs.is_empty() {
-                            ui.label(egui::RichText::new("No program is connected to a place on the map right now")
-                                .monospace().size(theme::FS_XS).color(theme::COLOR_TEXT_DIM));
-                        }
-                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                            for (name, conns) in &progs {
-                                let sel = focus.as_deref().map_or(false, |f| f.eq_ignore_ascii_case(name));
-                                if ui.selectable_label(sel, egui::RichText::new(format!("{:<24} {} conn", name, conns))
-                                    .monospace().size(theme::FS_XS)).clicked() {
-                                    pick_focus = Some(Some(name.clone()));
-                                }
-                            }
-                        });
-                    });
-                    if pick_focus.is_some() { ui.memory_mut(|m| m.close_popup()); }
-                }
+        if let Some(i) = self.geo.city_info() {
+            let months = ((unix_now - i.built as f64) / (30.0 * 86_400.0)).floor();
+            if months >= 4.0 {
+                extra.push((format!("The places data is {} months old \u{2014} some may be off. Update it in Actions \u{2192} Tools.", months), theme::SEV_MEDIUM));
             }
         }
+        {
+            // Board D's legend: what the marks on the plate mean.
+            let items: [(&str, egui::Color32, &str); 3] = [
+                ("\u{224B}", theme::SEV_CRITICAL, " red rings = pressure from a FOE"),
+                ("\u{224B}", theme::P_PHOSPHOR, " gold lines = coast and seabed"),
+                ("", theme::COLOR_TEXT_2, "line width = how much traffic"),
+            ];
+            let mut job = egui::text::LayoutJob::default();
+            for (i, (g, c, t)) in items.iter().enumerate() {
+                if i > 0 { job.append("    ", 0.0, egui::TextFormat { font_id: theme::mono(theme::FS_XS), ..Default::default() }); }
+                if !g.is_empty() { job.append(g, 0.0, egui::TextFormat { font_id: theme::mono(theme::FS_XS), color: *c, ..Default::default() }); }
+                job.append(t, 0.0, egui::TextFormat { font_id: theme::mono(theme::FS_XS), color: theme::COLOR_TEXT_2, ..Default::default() });
+            }
+            let lg = painter.layout_job(job);
+            let lines: Vec<_> = extra.iter().map(|(t, c)| painter.layout_no_wrap(t.clone(), theme::mono(theme::FS_XS - 0.5), *c)).collect();
+            let w = lines.iter().map(|g| g.size().x).fold(lg.size().x, f32::max) + 24.0;
+            let h = 14.0 + lg.size().y + lines.iter().map(|g| g.size().y + 4.0).sum::<f32>();
+            let r = egui::Rect::from_min_size(egui::pos2(view.left() + 12.0, view.bottom() - 12.0 - h), egui::vec2(w, h));
+            painter.rect_filled(r, 4.0, egui::Color32::from_rgba_unmultiplied(5, 4, 3, 210));
+            painter.rect_stroke(r, 4.0, egui::Stroke::new(1.0_f32, theme::COLOR_HAIR));
+            let mut y = r.top() + 7.0;
+            painter.galley(egui::pos2(r.left() + 12.0, y), lg.clone(), theme::COLOR_TEXT_2);
+            y += lg.size().y + 4.0;
+            for g in lines { let gh = g.size().y; painter.galley(egui::pos2(r.left() + 12.0, y), g, theme::COLOR_TEXT_2); y += gh + 4.0; }
+        }
+        let plate = |r: egui::Rect| {
+            painter.rect_filled(r, 4.0, egui::Color32::from_rgba_unmultiplied(12, 10, 6, 230));
+            painter.rect_stroke(r, 4.0, egui::Stroke::new(1.0_f32, theme::COLOR_HAIR));
+        };
         // U7 chip under the title: which program the map shows; click clears it.
         let mut clear_focus = false;
         if let Some(f) = &focus {
@@ -10122,8 +15068,8 @@ impl ThoughtSlayerApp {
                 let (places, _) = self.map_trails.counts(Some(f));
                 text.push_str(&format!(" \u{2022} 24 h: {}", places));
             }
-            let g = painter.layout_no_wrap(text, egui::FontId::monospace(theme::FS_XS + 0.5), theme::P_PHOSPHOR);
-            let r = egui::Rect::from_min_size(view.min + egui::vec2(8.0, 50.0), egui::vec2(g.size().x + 40.0, 20.0));
+            let g = painter.layout_no_wrap(text, theme::mono(theme::FS_XS), theme::P_PHOSPHOR);
+            let r = egui::Rect::from_min_size(view.min + egui::vec2(12.0, 12.0), egui::vec2(g.size().x + 40.0, 24.0));
             plate(r);
             painter.galley(egui::pos2(r.left() + 10.0, r.center().y - g.size().y / 2.0), g, theme::P_PHOSPHOR);
             let cresp = ui.interact(r, egui::Id::new("map_focus_chip"), egui::Sense::click())
@@ -10132,16 +15078,7 @@ impl ThoughtSlayerApp {
                 egui::FontId::monospace(theme::FS_SM), if cresp.hovered() { theme::COLOR_GOLD_BRIGHT } else { theme::COLOR_TEXT });
             if cresp.clicked() { clear_focus = true; }
         }
-        match toggle {
-            Some(0) => self.map_show_arcs = !self.map_show_arcs,
-            Some(1) => self.map_show_mesh = !self.map_show_mesh,
-            Some(2) => self.map_show_recent = !self.map_show_recent,
-            Some(3) => self.map_show_exposure = !self.map_show_exposure,
-            Some(4) => self.map_show_trails = !self.map_show_trails,
-            _ => {}
-        }
         if clear_focus { self.set_map_focus(None); }
-        if let Some(p) = pick_focus { self.set_map_focus(p); }
         if open_exposure { self.navigate_to(Place::Exposure); }
         if self.map_nodes.is_empty() {
             // Say why the map is empty: with no GeoIP database nothing can be
@@ -10166,33 +15103,25 @@ impl ThoughtSlayerApp {
 
         // Control stack (top-right): zoom in/out, fit world, home, dock/undock.
         {
-            let bw = 46.0;
-            let bh = 24.0;
-            let mut y = view.top() + 8.0;
-            let x = view.right() - bw - 8.0;
-            let dock_label = if full_view { "DOCK" } else { "FULL" };
-            let dock_tip = if full_view { "Dock back into the MONITOR bottom panel" } else { "Open the map full-window (MAP view)" };
-            let buttons: [(&str, &str); 5] = [
-                ("+", "Zoom in"), ("\u{2212}", "Zoom out"), ("FIT", "Fit the whole world"),
-                ("HOME", "Center on HOME"), (dock_label, dock_tip),
+            let bw = 36.0;
+            let bh = 36.0;
+            let mut y = view.top() + 10.0;
+            let x = view.right() - bw - 10.0;
+            let buttons: [(&str, &str); 4] = [
+                ("+", "Zoom in"), ("\u{2212}", "Zoom out"), ("FIT", "Fit everything"), ("HOME", "Center on home"),
             ];
             for (i, (label, tip)) in buttons.iter().enumerate() {
                 let r = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(bw, bh));
-                let b = ui.put(r, egui::Button::new(egui::RichText::new(*label).monospace().size(theme::FS_SM)
-                        .color(egui::Color32::from_rgb(190, 205, 170)))
-                    .fill(egui::Color32::from_rgba_unmultiplied(8, 14, 10, 220))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(55, 85, 55))))
-                    .on_hover_text(*tip);
+                let kind = *label;
+                let b = ui.allocate_ui_at_rect(r, |ui| theme::icon_button(ui, bw, true, |p, ir, c| map_icon(p, ir, c, kind)))
+                    .inner.on_hover_text(*tip);
                 if b.clicked() {
                     match i {
                         0 => zoom_at(&mut self.map_center, &mut self.map_zoom, view.center(), 1.6),
                         1 => zoom_at(&mut self.map_center, &mut self.map_zoom, view.center(), 1.0 / 1.6),
                         2 => { self.map_zoom = min_zoom; self.map_center = egui::Vec2::ZERO; }
                         3 => { self.map_center = egui::vec2(self.home_lon, self.home_lat); self.map_zoom = self.map_zoom.max(1.0); }
-                        _ => {
-                            if full_view { self.view = MainView::Monitor; self.bottom_tab = BottomTab::Map; }
-                            else { self.view = MainView::Map; }
-                        }
+                        _ => {}
                     }
                 }
                 y += bh + 4.0;
@@ -10202,8 +15131,18 @@ impl ThoughtSlayerApp {
 
         if let Some(p) = zoom_to { zoom_at(&mut self.map_center, &mut self.map_zoom, p, 2.5); }
         if let Some((ip, p, at)) = map_inspect { self.open_inspect(ip, p, Some(at)); }
+        if let Some(sel) = map_select { self.map_sel = Some(sel); self.map_pick = None; }
         if preview_pick.is_some() && map_menu_open.is_some() { self.preview_map_menu = false; }
-        if let Some(m) = map_menu_open { self.map_menu = Some(m); }
+        // The menu and the SELECTED card describe the same thing: its place,
+        // and the connection highlighted in its list.
+        if let Some(mut m) = map_menu_open {
+            if preview_pick.is_some() {
+                if let Some(r) = self.preview_map_row.take() { m.selected = r.min(m.entries.len().saturating_sub(1)); }
+            }
+            self.map_sel = Some(MapSel::Place(m.ips.clone()));
+            self.map_pick = m.entries.get(m.selected).map(MapPick::of);
+            self.map_menu = Some(m);
+        }
 
         // Stateful right-click context menu for the selected map marker. One
         // connection: its details + actions, as before. Several: a list of all
@@ -10226,8 +15165,8 @@ impl ThoughtSlayerApp {
                         let Some(cur) = menu.entries.get(sel) else { close = true; return };
                         ui.set_max_width(if many { 440.0 } else { 220.0 });
                         if many {
-                            ui.label(egui::RichText::new(format!("{} endpoint(s) \u{2022} {} connection(s)",
-                                menu.endpoints, menu.total)).monospace().size(theme::FS_SM).color(theme::COLOR_GOLD_BRIGHT));
+                            ui.label(egui::RichText::new(format!("{} endpoint(s) \u{2022} {} connection(s) \u{2022} {} live",
+                                menu.endpoints, menu.total, menu.entries.iter().filter(|e| e.live).count())).monospace().size(theme::FS_SM).color(theme::COLOR_GOLD_BRIGHT));
                             ui.label(egui::RichText::new("click a row to act on it \u{2022} double-click to inspect")
                                 .monospace().size(theme::FS_XS).color(theme::COLOR_TEXT_DIM));
                             const ROW_H: f32 = 15.0;
@@ -10301,7 +15240,10 @@ impl ThoughtSlayerApp {
                 });
             if area.response.clicked_elsewhere() { close = true; }
             if let Some(i) = select {
-                if let Some(m) = self.map_menu.as_mut() { m.selected = i; }
+                if let Some(m) = self.map_menu.as_mut() {
+                    m.selected = i;
+                    self.map_pick = m.entries.get(i).map(MapPick::of);
+                }
             }
             if let Some(a) = menu_action  { self.table.pending_actions.push(a); }
             // Anchor at the right-click point (on the node), not the menu item.
@@ -10481,7 +15423,7 @@ impl ThoughtSlayerApp {
         // G8: motion = bytes. Rates per edge and per node from the ETW totals
         // on the records, over steady 2 s windows, only while this tab is shown.
         // Frames are requested only while something moves (end of this fn).
-        let etw_on = self.etw.is_available();
+        let etw_on = self.etw.bytes_on();
         let mut animating = false;
         if etw_on && self.graph_rates.due(now) {
             let mut totals: HashMap<u64, (u64, u64)> = HashMap::new();
@@ -10643,6 +15585,20 @@ impl ThoughtSlayerApp {
                 c.r(), c.g(), c.b(), (a.clamp(0.0, 1.0) * 255.0) as u8)
         };
 
+        // ── The plate: faint isolines round HOME, behind everything ──
+        {
+            painter.rect_filled(rect, 0.0, theme::COLOR_BG);
+            let home_sp = sp_of(&HOME_ID.to_string());
+            let step = (46.0 * zoom.clamp(0.5, 2.5)).max(18.0);
+            let reach = rect.width().max(rect.height()) * 1.2;
+            let mut k = 1.0_f32;
+            while k * step < reach {
+                let a = (0.10 * (1.0 - (k * step / reach))).max(0.0);
+                painter.circle_stroke(home_sp, k * step, egui::Stroke::new(1.0_f32, theme::P_PHOSPHOR.gamma_multiply(a)));
+                k += 1.0;
+            }
+        }
+
         // ── Cluster-hull islands (item 7) — drawn behind everything ─
         if group_country && !lite {
             // Group visible IP screen positions by country code.
@@ -10655,10 +15611,8 @@ impl ThoughtSlayerApp {
             }
             // Stable palette: sort keys so a country keeps its colour frame-to-frame.
             let palette = [
-                egui::Color32::from_rgb(90, 140, 200), egui::Color32::from_rgb(200, 150, 90),
-                egui::Color32::from_rgb(140, 200, 120), egui::Color32::from_rgb(200, 110, 160),
-                egui::Color32::from_rgb(120, 180, 200), egui::Color32::from_rgb(190, 190, 110),
-                egui::Color32::from_rgb(170, 130, 210), egui::Color32::from_rgb(210, 130, 110),
+                theme::COLOR_LISTEN, theme::P_PHOSPHOR, theme::COLOR_INBOUND, theme::COLOR_UNKNOWN,
+                theme::COLOR_FROZEN, theme::SEV_MEDIUM, theme::COLOR_ROUTINE, theme::COLOR_SERVICE,
             ];
             let mut keys: Vec<&String> = groups.keys().collect();
             keys.sort();
@@ -10680,8 +15634,8 @@ impl ThoughtSlayerApp {
                 let col = palette[idx % palette.len()];
                 painter.add(egui::Shape::convex_polygon(
                     expanded,
-                    fade(col, 0.03),
-                    egui::Stroke::new(1.0_f32, fade(col, 0.08)),
+                    fade(col, 0.035),
+                    egui::Stroke::new(1.0_f32, fade(col, 0.16)),
                 ));
             }
         }
@@ -10693,13 +15647,13 @@ impl ThoughtSlayerApp {
             if !cull.contains(pa) && !cull.contains(pb) { continue; }
             let child_foe = meta.get(b).map(|m| m.is_foe).unwrap_or(false);
             let base = if a.starts_with("proc:") && child_foe {
-                egui::Color32::from_rgb(150, 60, 54)
+                theme::SEV_CRITICAL.gamma_multiply(0.7)
             } else if a == HOME_ID {
-                egui::Color32::from_rgb(96, 82, 46)
+                theme::P_PHOSPHOR.gamma_multiply(0.55)
             } else if b.starts_with("cc:") {
-                egui::Color32::from_rgb(44, 84, 96)
+                theme::COLOR_LISTEN.gamma_multiply(0.45)
             } else {
-                egui::Color32::from_rgb(64, 64, 46)
+                theme::COLOR_HAIR_2
             };
             let child_last = meta.get(b).map(|m| m.last_seen).unwrap_or(now);
             let heat  = graph_heat(now, child_last);
@@ -10786,7 +15740,7 @@ impl ThoughtSlayerApp {
 
             // Base fill: classification / kind colour, or the HEAT ramp for IPs.
             let (fill, label_col) = match m.kind {
-                GKind::Home    => (egui::Color32::from_rgb(88, 210, 100), egui::Color32::from_rgb(120, 230, 130)),
+                GKind::Home    => (theme::COLOR_GOLD_BRIGHT, theme::COLOR_GOLD_BRIGHT),
                 GKind::Process => (theme::COLOR_GOLD, theme::COLOR_GOLD_BRIGHT),
                 GKind::Ip      => {
                     if color_heat {
@@ -10797,13 +15751,13 @@ impl ThoughtSlayerApp {
                         (c, c)
                     }
                 }
-                GKind::Country => (egui::Color32::from_rgb(70, 150, 175), egui::Color32::from_rgb(120, 200, 220)),
+                GKind::Country => (theme::COLOR_LISTEN, theme::COLOR_LISTEN),
             };
 
             // Faux-bloom glow under HOME, foe IPs, and hot IP nodes (skip in lite).
             if !lite {
                 if m.kind == GKind::Home {
-                    graph_glow(&painter, sp, r, egui::Color32::from_rgb(88, 210, 100), 3, 1.0);
+                    graph_glow(&painter, sp, r, theme::COLOR_GOLD_BRIGHT, 3, 1.0);
                 } else if m.is_foe {
                     graph_glow(&painter, sp, r, theme::COLOR_FOE, 3, heat * dim);
                 } else if m.kind == GKind::Ip && heat > 0.8 {
@@ -10811,7 +15765,14 @@ impl ThoughtSlayerApp {
                 }
             }
 
-            painter.circle_filled(sp, r, fade(fill, vis));
+            if m.kind == GKind::Ip && !color_heat {
+                let mk = theme::classification_mark(m.cls, m.routine);
+                let ink = if mk == theme::Mark::Foe { theme::SEV_CRITICAL } else { fill };
+                painter.circle_filled(sp, r, fade(theme::COLOR_BG, 0.85 * vis));
+                theme::paint_mark(&painter, sp, (r * 2.0).max(6.0), mk, fade(ink, vis));
+            } else {
+                painter.circle_filled(sp, r, fade(fill, vis));
+            }
 
             // Threat rings (nested) + foe pulse.
             if m.kind == GKind::Ip {
@@ -10827,15 +15788,15 @@ impl ThoughtSlayerApp {
                 }
                 if m.honeypot {
                     painter.circle_stroke(sp, r + 4.5,
-                        egui::Stroke::new(1.0_f32, fade(egui::Color32::from_rgb(220, 90, 200), 0.8 * dim)));
+                        egui::Stroke::new(1.0_f32, fade(theme::COLOR_INBOUND, 0.8 * dim)));
                 }
                 if m.policy {
                     painter.circle_stroke(sp, r + 7.0,
-                        egui::Stroke::new(1.0_f32, fade(egui::Color32::from_rgb(90, 150, 235), 0.8 * dim)));
+                        egui::Stroke::new(1.0_f32, fade(theme::COLOR_LISTEN, 0.8 * dim)));
                 }
             }
             if m.kind == GKind::Home {
-                painter.circle_stroke(sp, r + 3.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(60, 140, 70)));
+                painter.circle_stroke(sp, r + 3.0, egui::Stroke::new(1.0_f32, theme::P_PHOSPHOR.gamma_multiply(0.7)));
             }
 
             let draw_label = match m.kind {
@@ -10853,7 +15814,7 @@ impl ThoughtSlayerApp {
                     sp + egui::vec2(0.0, r + 1.0),
                     egui::Align2::CENTER_TOP,
                     &text,
-                    egui::FontId::monospace(if m.kind == GKind::Home { 8.0 } else { 7.0 }),
+                    if m.kind == GKind::Ip { theme::mono(theme::FS_XS - 1.0) } else { theme::strong(theme::FS_XS) },
                     fade(label_col, (0.85 * vis).max(0.4)),
                 );
             }
@@ -10898,8 +15859,7 @@ impl ThoughtSlayerApp {
                         m.count,
                     );
                     nresp.clone().on_hover_text(
-                        egui::RichText::new(tip).monospace().size(9.0)
-                            .color(egui::Color32::from_rgb(195, 190, 150)),
+                        egui::RichText::new(tip).font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT),
                     );
                     let node_at = nresp.rect.center();
                     if nresp.clicked() {
@@ -10908,7 +15868,7 @@ impl ThoughtSlayerApp {
                     let ip = m.ip.clone();
                     let node_proc = m.process.clone();
                     nresp.context_menu(|ui| {
-                        ui.label(egui::RichText::new(&ip).monospace().size(9.0).color(theme::COLOR_GOLD_BRIGHT));
+                        ui.label(egui::RichText::new(&ip).monospace().size(theme::FS_XS).color(theme::COLOR_GOLD_BRIGHT));
                         ui.separator();
                         if ui.button("\u{2714} Mark Friend").clicked() { action = Some(TableAction::MarkFriend(ip.clone())); ui.close_menu(); }
                         if ui.button("\u{2716} Mark Foe").clicked()    { action = Some(TableAction::MarkFoe(ip.clone()));    ui.close_menu(); }
@@ -10924,8 +15884,7 @@ impl ThoughtSlayerApp {
                         GKind::Country => format!("{}\n{} endpoint(s)", m.country, m.count),
                         GKind::Ip      => String::new(),
                     };
-                    nresp.on_hover_text(egui::RichText::new(tip).monospace().size(9.0)
-                        .color(egui::Color32::from_rgb(180, 190, 160)));
+                    nresp.on_hover_text(egui::RichText::new(tip).font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT));
                 }
             }
         }
@@ -10942,95 +15901,81 @@ impl ThoughtSlayerApp {
         let ip_count   = meta.values().filter(|m| m.kind == GKind::Ip).count();
         let proc_count = meta.values().filter(|m| m.kind == GKind::Process).count();
         let foe_count  = meta.values().filter(|m| m.kind == GKind::Ip && m.is_foe).count();
-        painter.text(
-            egui::pos2(rect.max.x - 5.0, rect.min.y + 3.0),
-            egui::Align2::RIGHT_TOP,
-            &format!("{} proc  \u{2022}  {} ip  \u{2022}  \u{25CF} {} foe{}",
-                proc_count, ip_count, foe_count, if lite { "  \u{2022} LITE" } else { "" }),
-            egui::FontId::monospace(7.5),
-            egui::Color32::from_rgb(68, 62, 42),
-        );
-        if truncated > 0 {
-            painter.text(
-                egui::pos2(rect.max.x - 5.0, rect.min.y + 15.0),
-                egui::Align2::RIGHT_TOP,
-                &format!("(showing newest {} IPs, {} hidden)", MAX_NODES, truncated),
-                egui::FontId::monospace(7.0),
-                egui::Color32::from_rgb(120, 90, 50),
-            );
+        // Top right: what's on the graph, and a legend of the shapes.
+        {
+            let plate_bg = |r: egui::Rect| {
+                painter.rect_filled(r, 4.0, egui::Color32::from_rgba_unmultiplied(12, 10, 6, 225));
+                painter.rect_stroke(r, 4.0, egui::Stroke::new(1.0_f32, theme::COLOR_HAIR));
+            };
+            let stats = format!("{} programs \u{00B7} {} addresses \u{00B7} {} foe{}{}", proc_count, ip_count, foe_count,
+                if lite { " \u{00B7} lite" } else { "" },
+                if truncated > 0 { format!(" \u{00B7} newest {} shown, {} hidden", MAX_NODES, truncated) } else { String::new() });
+            let sg = painter.layout_no_wrap(stats, theme::mono(theme::FS_XS), theme::COLOR_TEXT_2);
+            let legend: [(&str, Option<theme::Mark>, egui::Color32); 6] = [
+                ("foe", Some(theme::Mark::Foe), theme::SEV_CRITICAL), ("unexplained", Some(theme::Mark::Unknown), theme::COLOR_UNKNOWN),
+                ("routine", Some(theme::Mark::Routine), theme::COLOR_ROUTINE), ("friend", Some(theme::Mark::Friend), theme::COLOR_FRIEND),
+                ("program", None, theme::COLOR_GOLD), ("country", None, theme::COLOR_LISTEN)];
+            let lw: f32 = legend.iter().map(|(w, _, _)| painter.layout_no_wrap(w.to_string(), theme::mono(theme::FS_XS - 1.0), theme::COLOR_TEXT).size().x + 26.0).sum();
+            let w = sg.size().x.max(lw) + 24.0;
+            let r = egui::Rect::from_min_size(egui::pos2(rect.max.x - 10.0 - w, rect.min.y + 10.0), egui::vec2(w, 50.0));
+            plate_bg(r);
+            painter.galley(r.min + egui::vec2(12.0, 8.0), sg, theme::COLOR_TEXT_2);
+            let mut x = r.left() + 12.0;
+            let y = r.top() + 35.0;
+            for (word, mk, col) in legend {
+                match mk {
+                    Some(m) => theme::paint_mark(&painter, egui::pos2(x + 4.0, y), 8.0, m, col),
+                    None => { painter.circle_filled(egui::pos2(x + 4.0, y), 4.0, col); }
+                }
+                let g = painter.layout_no_wrap(word.to_string(), theme::mono(theme::FS_XS - 1.0), theme::COLOR_TEXT_2);
+                let gw = g.size().x;
+                painter.galley(egui::pos2(x + 13.0, y - g.size().y / 2.0), g, theme::COLOR_TEXT_2);
+                x += gw + 26.0;
+            }
         }
         if ip_count == 0 {
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "No external connections yet",
-                egui::FontId::monospace(10.0),
-                egui::Color32::from_rgb(55, 55, 40),
-            );
+            painter.text(rect.center() - egui::vec2(0.0, 12.0), egui::Align2::CENTER_CENTER, "NO OUTSIDE CONNECTIONS YET",
+                theme::display(34.0), theme::COLOR_TEXT_2);
+            painter.text(rect.center() + egui::vec2(0.0, 18.0), egui::Align2::CENTER_CENTER,
+                "Programs appear here, linked to the addresses they talk to, as soon as they do.",
+                theme::mono(theme::FS_SM), theme::COLOR_TEXT_DIM);
         }
-        let focus_hint = if self.graph_focus.is_some() { " \u{2502} click bg to clear focus" } else { "" };
+        let focus_hint = if self.graph_focus.is_some() { " \u{00B7} click the background to clear focus" } else { "" };
         painter.text(
-            egui::pos2(rect.min.x + 4.0, rect.max.y - 14.0),
-            egui::Align2::LEFT_TOP,
-            &format!("ZOOM {:.1}x  [scroll zoom \u{2502} drag pan/nodes \u{2502} click focus/inspect \u{2502} right-click actions{}]",
+            egui::pos2(rect.min.x + 12.0, rect.max.y - 12.0),
+            egui::Align2::LEFT_BOTTOM,
+            &format!("{:.1}\u{00D7} \u{00B7} scroll to zoom \u{00B7} drag to move \u{00B7} click to focus \u{00B7} right-click for actions{}",
                 self.graph.zoom, focus_hint),
-            egui::FontId::monospace(7.5),
-            egui::Color32::from_rgb(55, 65, 45),
+            theme::mono(theme::FS_XS - 0.5),
+            theme::COLOR_TEXT_DIM,
         );
 
-        // ── Overlay buttons: GEO grouping, HEAT color, FIT VIEW ────
-        let group_rect = egui::Rect::from_min_size(
-            egui::pos2(rect.min.x + 4.0, rect.min.y + 3.0), egui::vec2(96.0, 14.0),
-        );
-        ui.push_id("graph_group_btn", |ui| {
-            let (txt, col) = if group_country {
-                ("GEO: ON", egui::Color32::from_rgb(120, 200, 220))
-            } else {
-                ("GEO: OFF", egui::Color32::from_rgb(90, 100, 80))
-            };
-            if ui.put(group_rect, egui::Button::new(
-                egui::RichText::new(txt).monospace().size(7.5).color(col))
-                .fill(egui::Color32::from_rgba_unmultiplied(6, 14, 16, 200))
-                .stroke(egui::Stroke::new(0.8_f32, egui::Color32::from_rgb(40, 66, 72))))
-                .on_hover_text("Toggle country-tier clustering + cluster-hull islands (IP → country)")
-                .clicked() {
-                self.graph_group_country = !self.graph_group_country;
+        // Top left: the two ways to draw it (chips); bottom right: fit.
+        {
+            let mut x = rect.min.x + 10.0;
+            for (i, (label, on, tip)) in [
+                ("Group by country", group_country, "Add a country tier between addresses and home, with a faint island round each country"),
+                ("Colour by volume", color_heat, "Colour addresses by how many connections they have (quiet \u{2192} busy) instead of by verdict"),
+            ].into_iter().enumerate() {
+                let g = painter.layout_no_wrap(label.to_string(), theme::strong(theme::FS_XS - 1.0), theme::COLOR_TEXT);
+                let br = egui::Rect::from_min_size(egui::pos2(x, rect.min.y + 10.0), egui::vec2(g.size().x + 16.0, 22.0));
+                let bresp = ui.interact(br, egui::Id::new(("graph_toggle", i)), egui::Sense::click())
+                    .on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+                map_chip(&painter, br, g, on, bresp.hovered());
+                if bresp.clicked() {
+                    if i == 0 { self.graph_group_country = !self.graph_group_country; } else { self.graph_color_heat = !self.graph_color_heat; }
+                }
+                x = br.right() + 8.0;
             }
-        });
-        let heat_rect = egui::Rect::from_min_size(
-            egui::pos2(rect.min.x + 4.0, rect.min.y + 20.0), egui::vec2(96.0, 14.0),
-        );
-        ui.push_id("graph_heat_btn", |ui| {
-            let (txt, col) = if color_heat {
-                ("HEAT: ON", egui::Color32::from_rgb(230, 170, 90))
-            } else {
-                ("HEAT: OFF", egui::Color32::from_rgb(90, 100, 80))
-            };
-            if ui.put(heat_rect, egui::Button::new(
-                egui::RichText::new(txt).monospace().size(7.5).color(col))
-                .fill(egui::Color32::from_rgba_unmultiplied(16, 12, 6, 200))
-                .stroke(egui::Stroke::new(0.8_f32, egui::Color32::from_rgb(72, 58, 40))))
-                .on_hover_text("Colour IP nodes by connection volume (gray → yellow → red) instead of classification")
-                .clicked() {
-                self.graph_color_heat = !self.graph_color_heat;
-            }
-        });
-        let fit_rect = egui::Rect::from_min_size(
-            egui::pos2(rect.max.x - 66.0, rect.max.y - 16.0), egui::vec2(62.0, 13.0),
-        );
-        ui.push_id("graph_fit_btn", |ui| {
-            if ui.put(fit_rect, egui::Button::new(
-                egui::RichText::new("FIT VIEW").monospace().size(7.5)
-                    .color(egui::Color32::from_rgb(80, 100, 70)))
-                .fill(egui::Color32::from_rgba_unmultiplied(8, 14, 8, 200))
-                .stroke(egui::Stroke::new(0.8_f32, egui::Color32::from_rgb(40, 70, 40))))
-                .on_hover_text("Frame the whole graph in view")
-                .clicked() {
+            let fr = egui::Rect::from_min_size(egui::pos2(rect.max.x - 10.0 - 34.0, rect.max.y - 10.0 - 34.0), egui::vec2(34.0, 34.0));
+            let fit = ui.allocate_ui_at_rect(fr, |ui| theme::icon_button(ui, 26.0, true, |p, ir, c| map_icon(p, ir, c, "FIT")))
+                .inner.on_hover_text("Frame the whole graph");
+            if fit.clicked() {
                 let (z, p) = graph_fit_view(&self.graph, rect);
                 self.graph.zoom = z;
                 self.graph.pan  = p;
             }
-        });
+        }
         // Frames only while something moves: the layout relaxing, a node
         // appearing, bytes flowing (G8 Idle test). A still graph costs nothing.
         if animating { ui.ctx().request_repaint_after(std::time::Duration::from_millis(33)); }
@@ -11061,6 +16006,7 @@ impl eframe::App for ThoughtSlayerApp {
             self.save_session_state();
             self.port_baseline.save_if_dirty(now_time);
             self.behavior.save_if_dirty(now_time);
+            self.prevalence.save_if_dirty(now_time);
             self.dns_prov.save_if_dirty(now_time);
             self.ledger.save_if_dirty(now_time);
             self.identity.save_if_dirty(now_time);
@@ -11113,8 +16059,8 @@ impl eframe::App for ThoughtSlayerApp {
                 while self.conn_rate_window.front().map_or(false, |&t| t < cutoff) {
                     self.conn_rate_window.pop_front();
                 }
-                self.rate_history.push_back(self.conn_rate_window.len() as f32 / 10.0);
-                while self.rate_history.len() > 120 { self.rate_history.pop_front(); }
+                let r = self.conn_rate_window.len() as f32 / 10.0;
+                self.rate_trend.push_second(unix_now, r, self.bytes_out_total);
                 self.last_rate_sample = unix_now;
             }
         }
@@ -11127,9 +16073,17 @@ impl eframe::App for ThoughtSlayerApp {
         // (see perform_quit). The minimize-to-tray gesture is handled separately
         // below so it is never confused with a quit.
         if ctx.input(|i| i.viewport().close_requested()) {
+            // The X asks: keep watching from the tray, or quit (remembered if
+            // the user said so). Without a tray icon there is nowhere to keep
+            // watching from, so it quits.
+            let tray = self.tray_available();
+            if tray && !self.quit_confirmed && self.close_choice != Some(false) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if self.close_choice == Some(true) { self.hide_to_tray(ctx); }
+                else { self.close_prompt = true; self.close_pick_tray = true; self.close_remember = false; }
             // Programs are frozen: ask before leaving them (A1) — never
             // silently release a frozen threat, never silently strand a program.
-            if self.freezer.suspended_count() > 0 && !self.quit_confirmed {
+            } else if self.freezer.suspended_count() > 0 && !self.quit_confirmed {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.quit_prompt = true;
             } else {
@@ -11150,6 +16104,19 @@ impl eframe::App for ThoughtSlayerApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 self.window_hidden = true;
+            }
+
+            // A second launch asked this copy to come forward (it found
+            // the single-instance claim taken and exited).
+            let urgent = std::mem::take(&mut self.pending_show_window);
+            if urgent {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
+            }
+            if crate::utils::instance::show_requested() || urgent {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.window_hidden = false;
             }
 
             // Poll tray icon click (left click = restore)
@@ -11205,6 +16172,8 @@ impl eframe::App for ThoughtSlayerApp {
             self.drain_firewall();
             self.drain_file_intel();
             self.drain_services(unix_now);
+            self.check_contested(unix_now);
+            self.tick_containment(unix_now);
             self.drain_sideload(unix_now);
             self.process_dns_provenance();
             self.judge_lolbin_pending(unix_now);
@@ -11212,9 +16181,11 @@ impl eframe::App for ThoughtSlayerApp {
             self.drain_file_events(unix_now);
             self.drain_clipboard(unix_now);
             self.tick_capture(unix_now);
+            self.drain_autostart();
             self.tick_persist(unix_now);
             self.tick_probation(unix_now);
             self.tick_doors(unix_now);
+            self.tick_timed_lifts(unix_now);
             self.refresh_evidence(unix_now);
             // Periodic maintenance must keep running in the tray too — the
             // early return used to skip every prune (detectors, caches,
@@ -11243,12 +16214,18 @@ impl eframe::App for ThoughtSlayerApp {
         if self.preview_case && self.records.iter().any(|r| r.pid > 4 && !r.process_path.is_empty()) {
             self.preview_case = false;
             let mut counts: HashMap<String, usize> = HashMap::new();
-            for r in self.records.iter().filter(|r| r.pid > 4 && !r.process_path.is_empty() && !r.key.remote_addr.is_empty()) {
+            let only = self.preview_case_proc.clone();
+            for r in self.records.iter().filter(|r| r.pid > 4 && !r.process_path.is_empty() && !r.key.remote_addr.is_empty()
+                && only.as_deref().map_or(true, |p| r.process_name.to_ascii_lowercase().contains(&p.to_ascii_lowercase()))) {
                 *counts.entry(r.process_name.clone()).or_default() += 1;
             }
             if let Some((name, _)) = counts.into_iter().max_by_key(|(_, n)| *n) {
                 // Wait until its signatures are in (the report says what's known).
-                if self.records.iter().any(|r| r.process_name == name && r.sig_pending) {
+                // …and its services' identities (read on the services worker).
+                let ids_pending = self.records.iter().filter(|r| r.process_name == name)
+                    .flat_map(|r| self.services.for_pid(r.pid).iter())
+                    .any(|s| self.services.identity(&s.name).is_none());
+                if ids_pending || self.records.iter().any(|r| r.process_name == name && r.sig_pending) {
                     self.preview_case = true;
                 } else {
                     let _ = self.write_case_file(&name, "Preview: case file written by the visual harness".to_string());
@@ -11265,6 +16242,8 @@ impl eframe::App for ThoughtSlayerApp {
         self.drain_firewall();
         self.drain_file_intel();
         self.drain_services(unix_now);
+        self.check_contested(unix_now);
+        self.tick_containment(unix_now);
         self.drain_sideload(unix_now);
         self.process_dns_provenance();
         self.judge_lolbin_pending(unix_now);
@@ -11272,9 +16251,11 @@ impl eframe::App for ThoughtSlayerApp {
         self.drain_file_events(unix_now);
         self.drain_clipboard(unix_now);
         self.tick_capture(unix_now);
+        self.drain_autostart();
         self.tick_persist(unix_now);
         self.tick_probation(unix_now);
         self.tick_doors(unix_now);
+        self.tick_timed_lifts(unix_now);
         self.refresh_evidence(unix_now);
         // A settings store failed to parse and was moved aside — tell the user
         // (it used to happen silently, e.g. Zero-Trust policies just vanished).
@@ -11312,6 +16293,8 @@ impl eframe::App for ThoughtSlayerApp {
         // Handle pending actions from previous frame
         self.handle_actions(ctx);
 
+        // Ctrl K — the command palette, from anywhere (even while typing).
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) { self.palette.toggle(); }
         // F2 — Action Center.
         if ctx.input(|i| i.key_pressed(egui::Key::F2)) { self.view = MainView::Actions; }
         // F1 — Field Guide from anywhere (even while typing); F1 again goes back.
@@ -11330,10 +16313,9 @@ impl eframe::App for ThoughtSlayerApp {
                 self.bottom_tab = match self.bottom_tab {
                     BottomTab::Alerts    => BottomTab::Incidents,
                     BottomTab::Incidents => BottomTab::Log,
-                    BottomTab::Log       => BottomTab::Map,
-                    BottomTab::Map       => BottomTab::Graph,
-                    BottomTab::Graph     => BottomTab::Timeline,
-                    BottomTab::Timeline  => BottomTab::Devices,
+                    BottomTab::Log       => BottomTab::Timeline,
+                    BottomTab::Timeline  => BottomTab::Graph,
+                    BottomTab::Graph     => BottomTab::Devices,
                     BottomTab::Devices   => BottomTab::Policy,
                     BottomTab::Policy    => BottomTab::Exposure,
                     BottomTab::Exposure  => BottomTab::Alerts,
@@ -11346,20 +16328,6 @@ impl eframe::App for ThoughtSlayerApp {
             }
         }
 
-        // Decay signal meter periodically
-        // Time-based (was every 3rd frame, so the decay speed depended on the
-        // frame rate — which is now adaptive rather than pinned at vsync).
-        // Applied once a second, not every frame: a continuous decay kept the
-        // title-bar bars easing — and the app drawing — for as long as there
-        // was any activity at all.
-        if now_time - self.last_signal_decay >= 1.0 {
-            let steps = ((now_time - self.last_signal_decay) / 0.05).floor();
-            if steps >= 1.0 {
-                for _ in 0..(steps as usize).min(40) { self.signal.decay(); }
-                self.last_signal_decay = now_time;
-            }
-        }
-        self.title_bar.set_signal(&self.signal.tail(5));
 
         // Prune process resolver cache periodically
         if now_time - self.last_resolver_prune >= 10.0 {
@@ -11369,497 +16337,236 @@ impl eframe::App for ThoughtSlayerApp {
 
         // Boot animation overlay (first-run reveal) — render it and skip the
         // rest of the frame until it completes.
-        if !self.boot.is_done() {
+        if !self.boot.is_done() && self.boot.covers_app(ctx) {
             egui::CentralPanel::default()
-                .frame(egui::Frame::default().fill(egui::Color32::BLACK))
-                .show(ctx, |ui| {
-                    self.boot.show(ctx, ui);
-                });
+                .frame(egui::Frame::default().fill(theme::COLOR_BG))
+                .show(ctx, |_ui| {});
+            let v = self.boot_verdict();
+            self.boot.show(ctx, &v);
             ctx.request_repaint();
             return;
         }
 
-        // ── Window chrome: title bar + elevation warning ────────────
+        // Last frame's panels, for the dashboard plate (collected afresh below).
+        let prev_plate = std::mem::replace(&mut self.plate_rects, crate::ui::crt::plate_take_rects(ctx));
+        if prev_plate != self.plate_rects && matches!(self.view, MainView::Dashboard | MainView::Actions) { ctx.request_repaint(); }
+
+        // ── Window chrome: one 48 px bar ────────────────────────────
+        // Mascot + wordmark, the views, the command palette, posture, and the
+        // window buttons (the old title bar + toolbar rows, merged).
+        let posture = self.posture();
+        let ac_badge = {
+            let cases = self.action_cases();
+            let open: Vec<&Case> = cases.iter().filter(|c| !self.dismissals.hides(c)).collect();
+            let serious = open.iter().any(|c| c.concern >= field_guide::Concern::High);
+            (!open.is_empty()).then(|| (open.len().to_string(),
+                if serious { theme::SEV_HIGH } else { theme::COLOR_GOLD_BRIGHT }))
+        };
         egui::TopBottomPanel::top("title_bar")
-            .frame(egui::Frame::default().fill(egui::Color32::from_rgb(6, 6, 6)))
+            .exact_height(theme::TITLE_BAR_HEIGHT)
+            .show_separator_line(false)
+            .frame(egui::Frame::none().fill(theme::COLOR_BG))
             .show(ctx, |ui| {
-                self.title_bar.show(ui, ctx);
-            });
-
-        // P1: a live remote-control session nobody vouched for — above
-        // everything else, in plain words.
-        self.show_remote_banner(ctx);
-        self.show_clip_banner(ctx);
-
-        let mut restart_elevated = false;
-        if !self.is_elevated {
-            egui::TopBottomPanel::top("elevation_warning")
-                .frame(egui::Frame::default()
-                    .fill(egui::Color32::from_rgb(40, 30, 8))
-                    .inner_margin(egui::Margin::symmetric(8.0, 3.0)))
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(
-                            "\u{26A0} NOT ELEVATED \u{2014} firewall, kick and network jails are off, and some programs can't be named.")
-                            .monospace().size(9.5).color(egui::Color32::from_rgb(255, 190, 80)));
-                        // One gesture from the problem to its fix (Useful).
-                        if ui.add(egui::Button::new(egui::RichText::new("RESTART AS ADMINISTRATOR").monospace().size(9.0)
-                            .color(egui::Color32::from_rgb(20, 16, 6))).fill(theme::HAZARD_YELLOW).min_size(egui::vec2(0.0, 16.0)))
-                            .on_hover_text("Asks Windows for Administrator (the usual prompt), starts ThoughtSlayer again with full protection, and closes this copy after saving. Nothing changes if you decline.")
-                            .clicked()
-                        {
-                            restart_elevated = true;
-                        }
-                        if let Some(note) = &self.elevate_note {
-                            ui.label(egui::RichText::new(note).monospace().size(9.0).color(theme::COLOR_TEXT_DIM));
-                        }
-                    });
-                });
-        }
-
-        if restart_elevated || std::mem::take(&mut self.pending_elevate) { self.restart_elevated(ctx); }
-
-        egui::TopBottomPanel::top("toolbar")
-            .frame(egui::Frame::default()
-                .fill(egui::Color32::from_rgb(8, 8, 8))
-                .inner_margin(egui::Margin::symmetric(8.0, 4.0)))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    // Top-level view switch: DASHBOARD hub / live MONITOR / full-window MAP.
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    // ACTIONS badge: open cases, red when any is serious.
-                    let ac_badge = {
-                        let cases = self.action_cases();
-                        let open: Vec<&Case> = cases.iter().filter(|c| !self.dismissals.hides(c)).collect();
-                        let serious = open.iter().any(|c| c.concern >= field_guide::Concern::High);
-                        (!open.is_empty()).then(|| (open.len().to_string(),
-                            if serious { theme::SEV_CRITICAL } else { egui::Color32::from_rgb(150, 140, 100) }))
-                    };
+                let rect = ui.max_rect();
+                self.title_bar.drag_surface(ui, ctx, rect);
+                ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0_f32, theme::COLOR_HAIR));
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(12.0);
+                    self.title_bar.brand(ui, ctx);
+                    ui.add_space(14.0);
                     for (v, label, tip) in [
-                        (MainView::Dashboard, "\u{25C9} DASHBOARD", "Full-window command hub"),
-                        (MainView::Monitor,   "\u{25A6} MONITOR",   "Live connection table + tabs"),
-                        (MainView::Map,       "\u{25CE} MAP",       "Full-window live geo map"),
-                        (MainView::Guide,     "\u{25C8} GUIDE",     "Field Guide \u{2014} what everything on screen means, in plain words (F1)"),
-                        (MainView::Actions,   "\u{25A3} ACTIONS",   "Action Center \u{2014} what needs you, and what you can do about it (F2)"),
+                        (MainView::Dashboard, "Dashboard", "Is everything OK? The answer, and what it stands on"),
+                        (MainView::Monitor,   "Monitor",   "Every live connection, grouped by program"),
+                        (MainView::Map,       "Map",       "Where your computer's conversations go"),
+                        (MainView::Actions,   "Actions",   "Action Center \u{2014} what needs you, and what you can do about it (F2)"),
+                        (MainView::Guide,     "Guide",     "Field Guide \u{2014} what everything on screen means, in plain words (F1)"),
                     ] {
                         let badge = if v == MainView::Actions { ac_badge.clone() } else { None };
-                        if theme::tab_button(ui, self.view == v, label, badge)
+                        if theme::tab_button_h(ui, self.view == v, label, badge, theme::TITLE_BAR_HEIGHT)
                             .on_hover_text(tip).clicked() {
                             if v == MainView::Guide && self.view != MainView::Guide { self.open_guide(); }
                             else { self.view = v; }
                         }
                     }
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.separator();
-
-                    // Table controls act only on the MONITOR table: shown there
-                    // only (on other pages they were dead pixels that pushed the
-                    // live counters under the right-hand buttons). The search box
-                    // gives up width first when the window is narrow.
-                    if self.view == MainView::Monitor {
-                        let search_w = (ui.available_width() - 820.0).clamp(90.0, 180.0);
-                        // Filter combo
-                        let current_label = self.table.filter.label();
-                        egui::ComboBox::from_id_source("filter_combo")
-                            .selected_text(egui::RichText::new(current_label).monospace().size(theme::FS_SM))
-                            .width(100.0)
-                            .show_ui(ui, |ui: &mut egui::Ui| {
-                                for mode in [
-                                    FilterMode::All,
-                                    FilterMode::FriendsOnly,
-                                    FilterMode::FoesOnly,
-                                    FilterMode::UnknownOnly,
-                                    FilterMode::IntelHits,
-                                    FilterMode::PolicyViolations,
-                                    FilterMode::Unexplained,
-                                    FilterMode::Routine,
-                                ] {
-                                    ui.selectable_value(&mut self.table.filter, mode, mode.label());
-                                }
-                            });
-
-                        ui.separator();
-
-                        // PRESET combo (F9) — apply or save filter+search combos
-                        egui::ComboBox::from_id_source("preset_combo")
-                            .selected_text(egui::RichText::new("PRESET").monospace().size(theme::FS_SM))
-                            .width(90.0)
-                            .show_ui(ui, |ui: &mut egui::Ui| {
-                                let mut apply: Option<usize> = None;
-                                let mut delete: Option<usize> = None;
-                                for (i, p) in self.filter_presets.iter().enumerate() {
-                                    ui.horizontal(|ui| {
-                                        if ui.selectable_label(false,
-                                            egui::RichText::new(&p.name).monospace().size(10.0)
-                                        ).clicked() {
-                                            apply = Some(i);
-                                        }
-                                        if ui.small_button("\u{00D7}").clicked() {
-                                            delete = Some(i);
-                                        }
-                                    });
-                                }
-                                if !self.filter_presets.is_empty() {
-                                    ui.separator();
-                                }
-                                if ui.selectable_label(false,
-                                    egui::RichText::new("+ Save current")
-                                        .monospace().size(10.0)
-                                        .color(theme::P_PHOSPHOR)
-                                ).clicked() {
-                                    self.preset_save_dialog = Some(String::new());
-                                }
-                                if let Some(i) = apply {
-                                    let p = &self.filter_presets[i];
-                                    self.table.filter = FilterMode::from_tag(&p.filter_mode);
-                                    self.table.search = p.search.clone();
-                                }
-                                if let Some(i) = delete {
-                                    self.filter_presets.remove(i);
-                                    self.save_filter_presets();
-                                }
-                            });
-
-                        ui.separator();
-
-                        // GROUP toggle: one row per program (lit) or per connection.
-                        let on = self.table.grouping;
-                        let group_color = if on { theme::COLOR_GOLD_BRIGHT } else { theme::COLOR_TEXT_DIM };
-                        if ui.add(egui::Button::new(
-                            egui::RichText::new("GROUP")
-                                .color(group_color).monospace().size(10.0),
-                        ).fill(if on { egui::Color32::from_rgb(28, 24, 12) } else { egui::Color32::from_rgb(15, 15, 15) })
-                        .stroke(egui::Stroke::new(1.0_f32, if on { egui::Color32::from_rgb(110, 95, 45) }
-                                                           else { egui::Color32::from_rgb(50, 45, 30) })))
-                        .on_hover_text(if on {
-                            "Grouped by program: one header per program with its connections under it. \
-                             Programs where nothing needs a look fold automatically; click a header (or \u{2190}/\u{2192}) \
-                             to fold or unfold. Similar names from the same install folder fold together. \
-                             Click for one row per connection."
-                        } else {
-                            "One row per connection. Click to group by program."
-                        })
-                        .clicked() {
-                            self.table.grouping = !on;
-                        }
-
-                        ui.separator();
-
-                        // Search
-                        // (No "SEARCH:" label — the hint text says what the box is.)
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.table.search)
-                                .id(egui::Id::new("conn_search"))
-                                .desired_width(search_w)
-                                .hint_text(theme::hint("search ip / process / geo  ( / )"))
-                                .font(egui::FontId::monospace(11.0))
-                        ).on_hover_text("Filter connections by IP, process name, state, or geo location");
-
-                        ui.separator();
-
-                    }
-
-                    // Connection counts — TCP (active) and UDP endpoints separately.
-                    let active = self.records.iter()
-                        .filter(|r| r.key.protocol != "UDP"
-                            && r.state != "CLOSED" && r.state != "TIME_WAIT")
-                        .count();
-                    let udp = self.records.iter()
-                        .filter(|r| r.key.protocol == "UDP" && r.state != "CLOSED")
-                        .count();
-                    // Fit the status items in what's left beside the right-hand
-                    // buttons (~290 px) — never overlap. When narrow, drop TOTAL,
-                    // then UDP, ACTIVE, SOAR and DECOY (both switches are also on
-                    // the DASHBOARD's DEFENSES card).
-                    let text_w = |t: &str| ui.fonts(|f| f.layout_no_wrap(t.to_string(),
-                        egui::FontId::monospace(10.0), egui::Color32::WHITE).size().x) + 8.0;
-                    let active_txt = format!("ACTIVE: {}", active);
-                    let udp_txt = format!("UDP: {}", udp);
-                    let total_txt = format!("TOTAL: {}", self.total_seen);
-                    let room = ui.available_width() - 290.0;
-                    // [active, udp, total, decoy, soar] — shown flags + widths.
-                    let widths = [text_w(&active_txt), text_w(&udp_txt), text_w(&total_txt),
-                                  text_w("DECOY: 00"), text_w("SOAR: 00")];
-                    let mut shown = [true, udp > 0, true, true, true];
-                    for drop in [2usize, 1, 0, 4, 3] {
-                        let need: f32 = (0..5).filter(|&i| shown[i]).map(|i| widths[i]).sum();
-                        if need <= room { break; }
-                        shown[drop] = false;
-                    }
-                    let [show_active, show_udp, show_total, show_decoy, show_soar] = shown;
-                    if show_active {
-                        ui.label(
-                            egui::RichText::new(active_txt)
-                                .color(theme::P_PHOSPHOR)
-                                .monospace().size(10.0)
-                        ).on_hover_text("Active TCP connections");
-                    }
-
-                    if show_udp {
-                        ui.label(
-                            egui::RichText::new(udp_txt)
-                                .color(egui::Color32::from_rgb(120, 170, 200))
-                                .monospace().size(10.0)
-                        ).on_hover_text("UDP endpoints (connectionless — local bind + process only)");
-                    }
-
-                    if show_total {
-                        ui.label(
-                            egui::RichText::new(total_txt)
-                                .color(theme::COLOR_TEXT_DIM)
-                                .monospace().size(10.0)
-                        ).on_hover_text("Connections seen since the log began");
-                    }
-
-                    // Active deception — click to arm/disarm honeyport tripwires.
-                    if show_decoy {
-                        let decoy_armed = self.deception.is_enabled();
-                        let (decoy_txt, decoy_col) = if decoy_armed {
-                            (format!("DECOY: {}", self.deception.bound_ports().len()),
-                             egui::Color32::from_rgb(255, 140, 200))
-                        } else {
-                            ("DECOY: off".to_string(), theme::COLOR_TEXT_DIM)
-                        };
-                        let decoy_resp = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(decoy_txt).color(decoy_col).monospace().size(10.0),
-                            ).sense(egui::Sense::click()),
-                        ).on_hover_text(
-                            "Active-deception honeyports: fake listening ports nothing legitimate ever \
-                             touches.\nClick to arm/disarm. Any inbound hit is a high-confidence tripwire.",
-                        );
-                        if decoy_resp.clicked() {
-                            self.toggle_deception();
-                        }
-                    }
-
-                    // SOAR — click to arm/disarm the response-playbook kill-switch.
-                    if show_soar {
-                        let soar_armed = self.playbook.is_armed();
-                        let (soar_txt, soar_col) = if soar_armed {
-                            (format!("SOAR: {}", self.playbook.enabled_count()),
-                             egui::Color32::from_rgb(120, 200, 160))
-                        } else {
-                            ("SOAR: off".to_string(), theme::COLOR_TEXT_DIM)
-                        };
-                        let soar_resp = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(soar_txt).color(soar_col).monospace().size(10.0),
-                            ).sense(egui::Sense::click()),
-                        ).on_hover_text(
-                            "SOAR-lite response playbooks (global kill-switch). Playbooks default to \
-                             dry-run \u{2014} edit data/playbooks.json to enable real blocking/killing.\n\
-                             Click to arm/disarm.",
-                        );
-                        if soar_resp.clicked() {
-                            self.toggle_soar();
-                        }
-                    }
-
-                    // Right-aligned reload intel button
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new(
-                            egui::RichText::new("RELOAD INTEL").color(theme::COLOR_TEXT_DIM).monospace().size(10.0),
-                        ).fill(egui::Color32::from_rgb(15, 15, 15))
-                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(50, 45, 30))))
-                        .on_hover_text("Reload threat intel blocklists, process policies, and honeypot config from disk")
-                        .clicked() {
-                            self.reload_intel();
-                        }
-
-                        ui.separator();
-
-                        if ui.add(egui::Button::new(
-                            egui::RichText::new("EXPORT").color(theme::COLOR_TEXT_DIM).monospace().size(10.0),
-                        ).fill(egui::Color32::from_rgb(15, 15, 15))
-                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(50, 45, 30))))
-                        .on_hover_text("Export current filtered connections to CSV in the data directory")
-                        .clicked() {
-                            self.export_connections_csv();
-                        }
-
-                        ui.separator();
-
-                        let updating = self.blocklist_rx.is_some();
-                        let upd_label = if updating { "UPDATING..." } else { "UPDATE LISTS" };
-                        let upd_color = if updating { theme::P_PHOSPHOR } else { theme::COLOR_TEXT_DIM };
-                        if ui.add(egui::Button::new(
-                            egui::RichText::new(upd_label).color(upd_color).monospace().size(10.0),
-                        ).fill(egui::Color32::from_rgb(15, 15, 15))
-                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(50, 45, 30))))
-                        .on_hover_text("Download threat intelligence blocklists from free public sources (Firehol, Abuse.ch, Spamhaus DROP, ipsum, Tor exits) — opt-in only, never automatic")
-                        .clicked() {
-                            if !updating {
-                                self.start_blocklist_update();
+                        self.title_bar.window_buttons(ui, ctx);
+                        ui.add_space(8.0);
+                        if !self.is_elevated {
+                            let r = top_chip(ui, theme::SEV_MEDIUM, "Limited", TopChipMark::Shield);
+                            if r.clicked() {
+                                self.limited_open = if self.limited_open.is_some() { None } else { Some(r.rect.right_bottom()) };
+                                self.limited_just_opened = true;
                             }
+                            r.on_hover_text("Watching only \u{2014} click for what still works and what's off until Administrator.");
+                            ui.add_space(6.0);
                         }
+                        let (pc, pw) = posture.chip();
+                        let r = top_chip(ui, pc, pw, TopChipMark::Dot(posture == Posture::ActNow));
+                        if r.clicked() { self.view = MainView::Dashboard; }
+                        r.on_hover_text(format!("{} \u{2014} open the dashboard for the whole answer", posture.title()));
+                        ui.add_space(10.0);
+                        // The command palette, as wide as there is room for.
+                        let w = (ui.available_width() - 16.0).clamp(36.0, 300.0);
+                        if command_button(ui, w).clicked() { self.palette.toggle(); }
                     });
                 });
             });
+        if posture == Posture::ActNow {
+            // The posture dot breathes only while something needs you now.
+            ctx.request_repaint_after(std::time::Duration::from_millis(66));
+        }
 
-        // Status bar (bottom panel)
+        // P1: a live remote-control session nobody vouched for — above
+        // everything else, in plain words.
+        self.show_remote_banner(ctx);
+        self.show_clip_banner(ctx);
+        self.show_paste_banner(ctx);
+
+        let mut restart_elevated = false;
+        if !self.is_elevated && !self.elev_banner_hidden && self.view == MainView::Dashboard {
+            egui::TopBottomPanel::top("elevation_warning")
+                .show_separator_line(false)
+                .frame(egui::Frame::none().fill(egui::Color32::from_rgb(29, 23, 7)))
+                .show(ctx, |ui| {
+                    let rect = ui.max_rect();
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(28.0);
+                        // A hazard-striped tab at the left edge.
+                        let (hz, _) = ui.allocate_exact_size(egui::vec2(14.0, 28.0), egui::Sense::hover());
+                        ui.painter().rect_filled(hz, 0.0, theme::COLOR_PANEL);
+                        theme::paint_stripes(ui.painter(), hz, theme::HAZARD_YELLOW, 9.0);
+                        ui.add_space(14.0);
+                        ui.label(egui::RichText::new("Watching only.").font(theme::strong(theme::FS_SM)).color(theme::SEV_MEDIUM));
+                        ui.label(egui::RichText::new("Without Administrator, ThoughtSlayer can't block, cut connections or name every program.")
+                            .font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_2));
+                        if let Some(note) = &self.elevate_note {
+                            ui.label(egui::RichText::new(note).font(theme::mono(theme::FS_XS)).color(theme::COLOR_TEXT_DIM));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(14.0);
+                            if theme::button(ui, theme::Btn::Quiet, "Hide for this session", true, true)
+                                .on_hover_text("Hide this until ThoughtSlayer restarts. The LIMITED mark stays in the top bar.")
+                                .clicked() { self.elev_banner_hidden = true; }
+                            ui.add_space(6.0);
+                            // One gesture from the problem to its fix (Useful).
+                            if theme::button(ui, theme::Btn::Primary, "Restart as admin", true, true)
+                                .on_hover_text("Asks Windows for Administrator (the usual prompt), starts ThoughtSlayer again with full protection, and closes this copy after saving. Nothing changes if you decline.")
+                                .clicked() { restart_elevated = true; }
+                        });
+                    });
+                    ui.painter().hline(rect.x_range(), ui.min_rect().bottom() - 0.5,
+                        egui::Stroke::new(1.0_f32, theme::HAZARD_YELLOW.gamma_multiply(0.35)));
+                });
+        }
+
+        if restart_elevated || std::mem::take(&mut self.pending_elevate) { self.restart_elevated(ctx); }
+
+        // Status bar (boards B and C): what's watching and how often, what
+        // ThoughtSlayer itself costs, and the counts — in words. The MAP and
+        // ACTION CENTER boards have none; there it stays away.
+        self.self_usage.sample(std::time::Duration::from_secs(2));
+        if matches!(self.view, MainView::Monitor | MainView::Dashboard) {
         egui::TopBottomPanel::bottom("status_bar")
+            .exact_height(22.0)
+            .show_separator_line(false)
             .frame(egui::Frame::default()
-                .fill(egui::Color32::from_rgb(6, 6, 6))
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(30, 30, 30)))
-                .inner_margin(egui::Margin::symmetric(8.0, 3.0)))
+                .fill(theme::COLOR_BG)
+                .inner_margin(egui::Margin::symmetric(14.0, 0.0)))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    // Signal meter
-                    self.signal.show(ui);
+                let top = ui.max_rect();
+                ui.painter().hline(top.x_range().expand(14.0), top.top() + 0.5, egui::Stroke::new(1.0_f32, theme::COLOR_HAIR));
+                let t = |s: String, c: egui::Color32| egui::RichText::new(s).font(theme::mono(theme::FS_XS)).color(c);
+                let dim = theme::COLOR_TEXT_DIM;
+                let dashboard = self.view == MainView::Dashboard;
+                // The right end first (uptime and the log / lookups), so the
+                // left can never run over it: it is clipped instead.
+                let up = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64() - self.session_start).max(0.0);
+                let (uh, um) = ((up / 3600.0) as u64, ((up % 3600.0) / 60.0) as u64);
+                let up_txt = if uh > 0 { format!("Up {} h {} min", uh, um) } else { format!("Up {} min", um) };
+                let right_txt = if dashboard {
+                    format!("Log {} / {} \u{00B7} oldest drops first", group_digits(self.conn_log.len() as u64),
+                        group_digits(crate::core::connection_log::MAX_ENTRIES as u64))
+                } else if self.dns.is_enabled() { "Hostname lookups ON".to_string() } else { "Hostname lookups OFF".to_string() };
+                let full = ui.max_rect();
+                let fw = |s: &str| ui.painter().layout_no_wrap(s.to_string(), theme::mono(theme::FS_XS), dim).size().x;
+                let right_w = fw(&up_txt) + 18.0 + fw(&right_txt) + 4.0;
+                let left = egui::Rect::from_min_max(full.min, egui::pos2(full.right() - right_w - 18.0, full.max.y));
+                let right = egui::Rect::from_min_max(egui::pos2(full.right() - right_w, full.min.y), full.max);
+                ui.allocate_ui_at_rect(left, |ui| {
+                ui.set_clip_rect(left.intersect(ui.clip_rect()));
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 18.0;
+                    // Watching, and how often (the real poll interval).
+                    let burst = self.sniffer.is_burst_mode();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+                        ui.painter().circle_filled(r.center(), 3.5, theme::EVIDENCE_POS);
+                        let every = if burst { crate::core::sniffer::BURST_INTERVAL_MS } else { crate::core::sniffer::BASE_INTERVAL_MS };
+                        ui.label(t(format!("Watching \u{00B7} every {} s{}", every as f64 / 1000.0, if burst { " while busy" } else { "" }), theme::EVIDENCE_POS));
+                    }).response.on_hover_text("ThoughtSlayer reads the connection table this often; it speeds up while lots is happening.");
 
-                    ui.separator();
+                    if !dashboard {
+                        // What the table shows.
+                        let rows = self.shown_rows();
+                        let shown = self.table.filter_records(rows, &self.dns_cache).len();
+                        ui.label(t(format!("Showing {} of {} \u{00B7} {}", shown, rows.len(), self.table.group_by.words()), dim));
+                    }
+                    let mb = self.self_usage.bytes as f64 / (1024.0 * 1024.0);
+                    ui.label(t(format!("ThoughtSlayer itself: {:.1}% CPU \u{00B7} {:.0} MB", self.self_usage.cpu_pct, mb), dim))
+                        .on_hover_text("This program's own share of the processor (all cores) and its memory in use (working set), measured every 2 s.");
 
-                    // P4: who is using the microphone / camera right now (only while it happens).
+                    if dashboard {
+                        // Verdict counts — each one filters the MONITOR.
+                        type CM = crate::ui::connection_table::FilterMode;
+                        let count = |f: CM| self.records.iter().filter(|r| f.matches(r)).count();
+                        let mut pick: Option<CM> = None;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for (k, (f, glyph, word)) in [(CM::FoesOnly, "\u{25C6}", "foe"), (CM::Unexplained, "\u{25CB}", "unknown"),
+                                                          (CM::FriendsOnly, "\u{25CF}", "friend")].into_iter().enumerate() {
+                                if k > 0 { ui.label(t(" \u{00B7} ".into(), dim)); }
+                                let n = count(f);
+                                let r = ui.add(egui::Label::new(t(format!("{} {} {}", glyph, n, word), dim)).sense(egui::Sense::click()))
+                                    .on_hover_text(format!("{} {} \u{2014} click to show only these in the Monitor", n, word))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if r.clicked() { pick = Some(f); }
+                            }
+                        });
+                        if let Some(f) = pick { self.table.filter = f; self.view = MainView::Monitor; }
+                        let on = self.dns.is_enabled();
+                        ui.label(t(if on { "Hostname lookups ON \u{2014} asks your DNS server".into() } else { "Hostname lookups OFF".into() }, dim))
+                            .on_hover_text(format!("{} Switch it in Actions \u{2192} Tools.", self.hostname_status()));
+                    }
+
+                    // Only while it happens: who is using the microphone / camera.
                     for (cap, users) in [crate::core::capture_watch::Capability::Microphone, crate::core::capture_watch::Capability::Camera]
                         .map(|c| (c, self.capture_now.iter().chain(&self.preview_capture).filter(|u| u.cap == c).map(|u| u.display()).collect::<Vec<_>>()))
                     {
                         if users.is_empty() { continue; }
-                        let text = format!("\u{25CF} {} {}", cap.tag(), users.join(", "));
-                        ui.label(egui::RichText::new(text).monospace().size(theme::FS_XS).color(theme::SEV_MEDIUM)
-                            .background_color(theme::HAZARD_DARK))
+                        ui.label(t(format!("\u{25CF} {} {}", cap.tag(), users.join(", ")), theme::SEV_MEDIUM))
                             .on_hover_text(format!("In use right now: the {} ({}). Windows' own record of camera and microphone use \u{2014} \
                                 ThoughtSlayer only raises LISTENING if a program uses it hidden, untouched and while sending data.",
                                 cap.label(), users.join(", ")));
-                        ui.separator();
                     }
 
-                    // Sniffer poll mode
-                    let mode = if self.sniffer.is_burst_mode() { "BURST" } else { "NORMAL" };
-                    ui.label(
-                        egui::RichText::new(format!("POLL:{}", mode))
-                            .color(theme::COLOR_TEXT_DIM)
-                            .monospace().size(9.0)
-                    ).on_hover_text("Sniffer poll mode \u{2014} BURST: rapid polling during high activity, NORMAL: standard interval");
-
-                    ui.separator();
-
-                    // Session uptime
-                    let up_secs = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs_f64() - self.session_start;
-                    let up_h = (up_secs / 3600.0) as u64;
-                    let up_m = ((up_secs % 3600.0) / 60.0) as u64;
-                    let up_s = (up_secs % 60.0) as u64;
-                    ui.label(
-                        egui::RichText::new(format!("UP:{:02}:{:02}:{:02}", up_h, up_m, up_s))
-                            .color(theme::COLOR_TEXT_DIM)
-                            .monospace().size(9.0)
-                    ).on_hover_text("Session uptime since ThoughtSlayer started");
-
-                    // Connection rate (rolling 10-second window)
-                    // conn_rate_window holds UNIX timestamps (see process_sniffer).
-                    let rate_cutoff = SystemTime::now().duration_since(UNIX_EPOCH)
-                        .unwrap_or_default().as_secs_f64() - 10.0;
-                    while self.conn_rate_window.front().map_or(false, |&t| t < rate_cutoff) {
-                        self.conn_rate_window.pop_front();
-                    }
-                    let rate = self.conn_rate_window.len() as f64 / 10.0;
-                    let rate_color = if rate >= 5.0 {
-                        egui::Color32::from_rgb(230, 80, 80)   // high — possible scan/flood
-                    } else if rate >= 1.0 {
-                        theme::P_PHOSPHOR
-                    } else {
-                        theme::COLOR_TEXT_DIM
-                    };
-                    ui.label(
-                        egui::RichText::new(format!("RATE:{:.1}/s", rate))
-                            .color(rate_color)
-                            .monospace().size(9.0)
-                    ).on_hover_text("New connections per second (rolling 10-second average). High values may indicate a scan or flood.");
-
-                    ui.separator();
-
-                    // Classification chip helper: active = inverted colors, inactive = normal
-                    let friends  = self.records.iter().filter(|r| r.classification == Classification::Friend).count();
-                    let foes     = self.records.iter().filter(|r| r.classification == Classification::Foe).count();
-                    let unknowns = self.records.iter().filter(|r| r.classification == Classification::Unknown).count();
-                    let blocked  = self.records.iter().filter(|r| r.blocked).count();
-                    let intel_n  = self.records.iter().filter(|r| r.intel_hit).count();
-                    let pol_n    = self.records.iter().filter(|r| r.policy_violation).count();
-
-                    // Chip: (label, count, accent_color, FilterMode)
-                    type CM = crate::ui::connection_table::FilterMode;
-                    let chips: &[(&str, usize, egui::Color32, CM)] = &[
-                        ("F", friends,  theme::COLOR_FRIEND,  CM::FriendsOnly),
-                        ("X", foes,     theme::COLOR_FOE,     CM::FoesOnly),
-                        ("?", unknowns, theme::COLOR_UNKNOWN, CM::UnknownOnly),
-                    ];
-                    for &(lbl, n, accent, fmode) in chips {
-                        let active = self.table.filter == fmode;
-                        let (text_c, bg_c, stroke_c) = if active {
-                            (egui::Color32::from_rgb(8, 8, 6), accent,
-                             egui::Stroke::new(1.0_f32, accent))
-                        } else {
-                            (accent, egui::Color32::from_rgb(10, 10, 8),
-                             egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(40, 38, 28)))
-                        };
-                        let chip = ui.add(
-                            egui::Button::new(
-                                egui::RichText::new(format!("{}:{}", lbl, n))
-                                    .color(text_c).monospace().size(9.0),
-                            ).fill(bg_c).stroke(stroke_c)
-                        );
-                        if chip.clicked() {
-                            self.table.filter = if active { CM::All } else { fmode };
-                        }
-                        chip.on_hover_text(match fmode {
-                            CM::FriendsOnly => format!("{} FRIEND connections — click to filter", n),
-                            CM::FoesOnly    => format!("{} FOE connections — click to filter", n),
-                            CM::UnknownOnly => format!("{} UNKNOWN connections — click to filter", n),
-                            _ => String::new(),
-                        });
-                    }
-
-                    // INTEL / POLICY filter chips — rendered separately from the
-                    // F/X/? set because they only act as filters when hits exist.
-                    for &(lbl, n, accent, fmode) in &[
-                        ("!", intel_n, theme::COLOR_FOE,  CM::IntelHits),
-                        ("P", pol_n,   theme::COLOR_GOLD, CM::PolicyViolations),
-                    ] {
-                        if n == 0 { continue; }
-                        let active = self.table.filter == fmode;
-                        let (text_c, bg_c, stroke_c) = if active {
-                            (egui::Color32::from_rgb(8, 8, 6), accent,
-                             egui::Stroke::new(1.0_f32, accent))
-                        } else {
-                            (accent, egui::Color32::from_rgb(10, 10, 8),
-                             egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(40, 38, 28)))
-                        };
-                        let chip = ui.add(
-                            egui::Button::new(
-                                egui::RichText::new(format!("{}:{}", lbl, n))
-                                    .color(text_c).monospace().size(9.0),
-                            ).fill(bg_c).stroke(stroke_c)
-                        );
-                        if chip.clicked() {
-                            self.table.filter = if active { CM::All } else { fmode };
-                        }
-                        chip.on_hover_text(match fmode {
-                            CM::IntelHits        => format!("{} INTEL-flagged connections — click to filter", n),
-                            CM::PolicyViolations => format!("{} POLICY-violation connections — click to filter", n),
-                            _ => String::new(),
-                        });
-                    }
-
-                    if blocked > 0 {
-                        ui.label(
-                            egui::RichText::new(format!("BLK:{}", blocked))
-                                .color(egui::Color32::from_rgb(200, 80, 80))
-                                .monospace().size(9.0)
-                        ).on_hover_text(format!("{} IP addresses currently blocked by firewall rules", blocked));
-                    }
-                    // Log count (right-aligned)
+                });
+                });
+                ui.allocate_ui_at_rect(right, |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(format!("LOG:{}", self.conn_log.len()))
-                                .color(theme::COLOR_TEXT_DIM)
-                                .monospace().size(9.0)
-                        );
+                        ui.spacing_mut().item_spacing.x = 18.0;
+                        ui.label(t(up_txt, dim)).on_hover_text("How long ThoughtSlayer has been watching this session");
+                        let r = ui.label(t(right_txt, dim));
+                        if dashboard {
+                            r.on_hover_text("The connection history keeps a fixed number of entries; when it is full the oldest go first.");
+                        } else {
+                            r.on_hover_text(format!("{} Switch it in Actions \u{2192} Tools.", self.hostname_status()));
+                        }
                     });
                 });
             });
+        }
 
         // Bottom tabs panel — only in MONITOR view (the DASHBOARD hub takes over the
         // whole central area). Height is SELF-MANAGED via `bottom_panel_h` and a
@@ -11872,41 +16579,47 @@ impl eframe::App for ThoughtSlayerApp {
         // bar ≈ 180px); the old 80%-of-screen cap could squeeze it to a header.
         let max_panel_h = (screen_h - 330.0).min(screen_h * 0.80).max(120.0);
         self.bottom_panel_h = self.bottom_panel_h.clamp(90.0, max_panel_h);
-        let panel_h = self.bottom_panel_h;
+        // Closed, the dock is one strip: its tabs and the latest alert.
+        // Closed: the grip (6), the tab strip, and the frame's bottom margin (4).
+        let panel_h = if self.dock_open { self.bottom_panel_h } else { 6.0 + 4.0 + theme::TAB_H + 4.0 };
+        let latest = self.alerts.entries().last().map(|e| (e.timestamp.clone(), e.tag, e.message.clone()));
         egui::TopBottomPanel::bottom("bottom_tabs_v3")
             .resizable(false)
             .exact_height(panel_h)
+            .show_separator_line(false)
             .frame(egui::Frame::default()
-                .fill(egui::Color32::from_rgb(4, 4, 4))
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(40, 38, 28)))
-                // 10px sides so content clears the 3px hazard-tape border.
-                .inner_margin(egui::Margin { left: 10.0, right: 10.0, top: 2.0, bottom: 6.0 }))
+                .fill(theme::COLOR_BG)
+                .inner_margin(egui::Margin { left: 10.0, right: 10.0, top: 0.0, bottom: 4.0 }))
             .show(ctx, |ui| {
-                // ── Draggable divider grip along the top edge ──
+                let top = ui.max_rect();
+                ui.painter().hline(top.x_range().expand(10.0), top.top() + 0.5, egui::Stroke::new(1.0_f32, theme::COLOR_HAIR));
+                // ── Draggable divider grip along the top edge (drag up to open) ──
                 let (grip_rect, grip) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 6.0), egui::Sense::drag());
+                    egui::vec2(ui.available_width(), 6.0), egui::Sense::click_and_drag());
                 if grip.hovered() || grip.dragged() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
                 }
                 if grip.dragged() {
+                    if !self.dock_open && grip.drag_delta().y < -2.0 { self.dock_open = true; }
                     // Dragging up (negative dy) grows the panel; clamp to bounds.
                     self.bottom_panel_h =
                         (self.bottom_panel_h - grip.drag_delta().y).clamp(90.0, max_panel_h);
                 }
+                if grip.double_clicked() { self.dock_open = !self.dock_open; }
                 let grip_col = if grip.hovered() || grip.dragged() {
                     theme::COLOR_GOLD_BRIGHT
                 } else {
-                    egui::Color32::from_rgb(70, 62, 40)
+                    theme::COLOR_HAIR_2
                 };
                 let gx = grip_rect.center().x;
                 let gy = grip_rect.center().y;
-                ui.painter().hline(gx - 26.0..=gx + 26.0, gy, egui::Stroke::new(2.0_f32, grip_col));
+                ui.painter().hline(gx - 16.0..=gx + 16.0, gy, egui::Stroke::new(2.0_f32, grip_col));
 
                 // Tab strip — shared tab style (gold underline + count badges).
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    let dim_badge = egui::Color32::from_rgb(150, 140, 100);
-                    let red = egui::Color32::from_rgb(255, 95, 95);
+                    let dim_badge = theme::COLOR_GOLD_BRIGHT;
+                    let red = theme::SEV_HIGH;
                     let inc_n  = self.correlation.len();
                     let inc_ms = self.correlation.multistage_count();
                     let alerts_n = self.alerts.count();
@@ -11917,51 +16630,76 @@ impl eframe::App for ThoughtSlayerApp {
                         (d.iter().filter(|x| x.reach.open_to_others()).count(),
                          d.iter().filter(|x| x.reach <= crate::core::exposure::Reach::Everywhere).count())
                     };
-                    let tabs: [(BottomTab, &str, Option<(String, egui::Color32)>, &str); 9] = [
+                    let tabs: [(BottomTab, &str, Option<(String, egui::Color32)>, &str); 8] = [
                         (BottomTab::Alerts, "ALERTS",
-                            Some((alerts_n.to_string(), dim_badge)), "Alert feed + firewall rule viewer"),
-                        (BottomTab::Incidents, "INCIDENTS",
-                            Some(if inc_ms > 0 { (format!("{} \u{26A0}{}", inc_n, inc_ms), red) }
-                                 else { (inc_n.to_string(), dim_badge) }),
-                            "Correlated ATT&CK kill-chains (red = multi-stage)"),
-                        (BottomTab::Log, "LOG",
-                            Some((self.conn_log.len().to_string(), dim_badge)), "Connection history"),
-                        (BottomTab::Map, "MAP", None, "Live geo map (also available full-window: MAP view)"),
-                        (BottomTab::Graph, "GRAPH", None, "Process \u{2194} IP \u{2194} country graph"),
-                        (BottomTab::Timeline, "TIMELINE", None, "Per-process first/last-seen timeline"),
+                            Some((alerts_n.to_string(), if self.alerts.threat_count() > 0 { red } else { dim_badge })), "Alert feed + firewall rule viewer"),
+                        (BottomTab::Incidents, "Incidents",
+                            if inc_n > 0 { Some((inc_n.to_string(), red)) } else { None },
+                            if inc_ms > 0 { "Related detections grouped into attack chains \u{2014} some span several stages" }
+                            else { "Related detections grouped into attack chains" }),
+                        (BottomTab::Log, "Log", None, "Connection history (newest first; the oldest drop off at 10,000)"),
+                        (BottomTab::Timeline, "Timeline", None, "When each program was first and last seen"),
+                        (BottomTab::Graph, "Graph", None, "Programs, the addresses they talk to, and where"),
                         (BottomTab::Devices, "DEVICES",
                             Some((self.lan.len().to_string(), dim_badge)), "Passive LAN asset inventory"),
-                        (BottomTab::Policy, "POLICY",
-                            Some(if enf_n > 0 { (format!("{} \u{1F6E1}{}", pol_n, enf_n), egui::Color32::from_rgb(120, 210, 150)) }
-                                 else { (pol_n.to_string(), dim_badge) }),
+                        (BottomTab::Policy, "Policy",
+                            if enf_n > 0 { Some((format!("{} \u{00B7} {} enforcing", pol_n, enf_n), dim_badge)) }
+                            else if pol_n > 0 { Some((pol_n.to_string(), dim_badge)) } else { None },
                             "Zero-Trust per-app egress policies \u{2014} learn, allow, enforce"),
                         (BottomTab::Exposure, "EXPOSURE",
                             Some((doors_open.to_string(), if doors_wide > 0 { theme::SEV_MEDIUM } else { dim_badge })),
                             "Open ports on this PC \u{2014} what other devices could reach, and how far"),
                     ];
                     for (tab, label, badge, tip) in tabs {
-                        if theme::tab_button(ui, self.bottom_tab == tab, label, badge)
+                        if theme::tab_button(ui, self.dock_open && self.bottom_tab == tab, label, badge)
                             .on_hover_text(tip).clicked() {
-                            self.bottom_tab = tab;
+                            if self.dock_open && self.bottom_tab == tab { self.dock_open = false; }
+                            else { self.bottom_tab = tab; self.dock_open = true; }
                         }
                     }
                     ui.spacing_mut().item_spacing.x = 8.0;
 
-                    if matches!(self.bottom_tab, BottomTab::Alerts | BottomTab::Log | BottomTab::Incidents) {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new(
-                                egui::RichText::new("CLEAR")
-                                    .color(egui::Color32::from_rgb(220, 65, 65)).monospace().size(10.0),
-                            ).fill(egui::Color32::from_rgb(35, 12, 12))
-                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 40, 40))))
-                            .clicked() {
-                                self.confirm_clear = true;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.dock_open {
+                            if theme::button(ui, theme::Btn::Quiet, "Close \u{25BE}", true, true)
+                                .on_hover_text("Fold the dock to one line (the latest alert stays in view)").clicked() {
+                                self.dock_open = false;
                             }
-                        });
-                    }
+                            if matches!(self.bottom_tab, BottomTab::Alerts | BottomTab::Log | BottomTab::Incidents)
+                                && theme::button(ui, theme::Btn::Danger, "Clear", true, true).clicked() {
+                                self.confirm_clear = Some(self.bottom_tab);
+                            }
+                        } else {
+                            if theme::button(ui, theme::Btn::Quiet, "Open \u{25B4}", true, true).clicked() {
+                                self.dock_open = true;
+                            }
+                            if let Some((ts, tag, msg)) = &latest {
+                                let w = ui.available_width() - 12.0;
+                                if w > 120.0 {
+                                    let mut job = egui::text::LayoutJob::default();
+                                    let f = |c| egui::TextFormat { font_id: theme::mono(theme::FS_SM - 0.5), color: c, ..Default::default() };
+                                    let (glyph, gcol) = match tag {
+                                        AlertTag::Foe => ("\u{25C6}", theme::SEV_CRITICAL),
+                                        AlertTag::Warn => ("\u{25B2}", theme::SEV_MEDIUM),
+                                        _ => ("\u{25CF}", theme::COLOR_TEXT_DIM),
+                                    };
+                                    let (head, rest) = event_head(msg);
+                                    job.append(ts, 0.0, f(theme::COLOR_TEXT_DIM));
+                                    job.append(&format!(" {} {}", glyph, head), 0.0, f(gcol));
+                                    job.append(&format!(" {}", rest), 0.0, f(theme::COLOR_TEXT_2));
+                                    job.wrap = egui::text::TextWrapping::truncate_at_width(w.min(560.0));
+                                    let r = ui.add(egui::Label::new(job).truncate().sense(egui::Sense::click()))
+                                        .on_hover_text(msg.as_str());
+                                    if r.clicked() { self.bottom_tab = BottomTab::Alerts; self.dock_open = true; }
+                                }
+                            }
+                        }
+                    });
                 });
+                if !self.dock_open { return; }
 
-                ui.separator();
+                let (sep, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+                ui.painter().hline(sep.x_range(), sep.center().y, egui::Stroke::new(1.0_f32, theme::COLOR_HAIR));
 
                 // ── Tab content ─────────────────────────────────────
                 match self.bottom_tab {
@@ -11995,53 +16733,68 @@ impl eframe::App for ThoughtSlayerApp {
                                 .filter_map(|(k, s)| crate::core::door_fix::Target::from_key(&k).map(|t| (t, s)))
                                 .collect();
                         doors_closed.sort_by(|a, b| a.0.name.cmp(&b.0.name));
-                        if !blocked_ips.is_empty() || !doors_closed.is_empty() {
+                        // Program blocks and network jails: Windows Firewall's
+                        // window doesn't show them, so this list has to.
+                        let programs = crate::core::firewall::program_rules(&self.blocked_rules);
+                        if !blocked_ips.is_empty() || !doors_closed.is_empty() || !programs.is_empty() {
                             let mut unblock: Option<String> = None;
+                            let mut lift: Option<String> = None;
                             let mut reopen: Option<Action> = None;
                             let mut clear_all = false;
-                            let title = match (blocked_ips.len(), doors_closed.len()) {
-                                (n, 0) => format!("\u{1F6AB} FIREWALL \u{2014} {} blocked IP(s)", n),
-                                (0, m) => format!("\u{1F6AB} FIREWALL \u{2014} {} closed door(s)", m),
-                                (n, m) => format!("\u{1F6AB} FIREWALL \u{2014} {} blocked IP(s) \u{00B7} {} closed door(s)", n, m),
-                            };
+                            let counts: Vec<String> = [(blocked_ips.len(), "blocked IP(s)"), (programs.len(), "blocked program(s)"),
+                                                       (doors_closed.len(), "closed door(s)")].iter()
+                                .filter(|(n, _)| *n > 0).map(|(n, what)| format!("{} {}", n, what)).collect();
+                            let title = format!("\u{1F6AB} FIREWALL \u{2014} {}", counts.join(" \u{00B7} "));
                             egui::CollapsingHeader::new(
                                 egui::RichText::new(title)
-                                    .monospace().size(10.0).color(egui::Color32::from_rgb(210, 120, 90)))
+                                    .monospace().size(theme::FS_SM).color(egui::Color32::from_rgb(210, 120, 90)))
                                 .id_source("fw_blocked_rules")
                                 .default_open(false)
                                 .show(ui, |ui| {
                                     for (t, scopes) in &doors_closed {
                                         for scope in scopes {
                                             ui.horizontal(|ui| {
-                                                if ui.small_button(egui::RichText::new("reopen").size(8.5)).clicked() {
+                                                if ui.small_button(egui::RichText::new("reopen").size(theme::FS_XS)).clicked() {
                                                     reopen = Some(Action::OpenDoor { target: t.clone(), scope: *scope });
                                                 }
-                                                ui.label(egui::RichText::new(format!("\u{1F6E1} {}", t.name)).monospace().size(9.5)
+                                                ui.label(egui::RichText::new(format!("\u{1F6E1} {}", t.name)).monospace().size(theme::FS_XS)
                                                     .color(theme::COLOR_TEXT));
                                                 ui.label(egui::RichText::new(format!("closed {} \u{2014} inbound {}", scope.label(), t.ports_text()))
-                                                    .monospace().size(9.0).color(theme::COLOR_TEXT_DIM));
+                                                    .monospace().size(theme::FS_XS).color(theme::COLOR_TEXT_DIM));
                                             });
                                         }
                                     }
                                     for (ip, all, apps) in &blocked_ips {
                                         ui.horizontal(|ui| {
-                                            if ui.small_button(egui::RichText::new("unblock").size(8.5)).clicked() {
+                                            if ui.small_button(egui::RichText::new("unblock").size(theme::FS_XS)).clicked() {
                                                 unblock = Some(ip.clone());
                                             }
-                                            ui.label(egui::RichText::new(ip).monospace().size(9.5)
+                                            ui.label(egui::RichText::new(ip).monospace().size(theme::FS_XS)
                                                 .color(theme::COLOR_TEXT));
                                             let scope = match (*all, apps.is_empty()) {
                                                 (true, true) => "all apps".to_string(),
                                                 (true, false) => format!("all apps + per-app: {}", apps.join(", ")),
                                                 (false, _) => format!("per-app: {}", apps.join(", ")),
                                             };
-                                            ui.label(egui::RichText::new(scope).monospace().size(9.0)
+                                            ui.label(egui::RichText::new(scope).monospace().size(theme::FS_XS)
                                                 .color(theme::COLOR_TEXT_DIM));
+                                        });
+                                    }
+                                    for r in &programs {
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button(egui::RichText::new("unblock").size(theme::FS_XS)).clicked() {
+                                                lift = Some(r.base.clone());
+                                            }
+                                            ui.label(egui::RichText::new(&r.exe).monospace().size(theme::FS_XS)
+                                                .color(theme::COLOR_TEXT));
+                                            ui.label(egui::RichText::new(if r.jail { "network jail (FREEZE) \u{2014} all traffic" }
+                                                                         else { "program blocked \u{2014} all traffic" })
+                                                .monospace().size(theme::FS_XS).color(theme::COLOR_TEXT_DIM));
                                         });
                                     }
                                     ui.add_space(4.0);
                                     if ui.small_button(egui::RichText::new("remove ALL ThoughtSlayer rules\u{2026}")
-                                        .size(8.5).color(egui::Color32::from_rgb(230, 110, 90))).clicked() {
+                                        .size(theme::FS_XS).color(egui::Color32::from_rgb(230, 110, 90))).clicked() {
                                         clear_all = true;
                                     }
                                 });
@@ -12049,6 +16802,15 @@ impl eframe::App for ThoughtSlayerApp {
                                 // Runs on the FirewallWorker; drain_firewall clears
                                 // [B], alerts and force-refreshes this list.
                                 self.fw_worker.submit(FwOp::Unblock, &ip, FwOrigin::RuleViewer);
+                                self.forget_ip_lift(&ip);
+                            }
+                            if let Some(base) = lift {
+                                // A 1-hour lift promised for this block goes with it.
+                                let promised: Vec<String> = self.timed_lifts.iter().filter_map(|t| t.program.as_ref())
+                                    .map(|(_, p)| p.clone())
+                                    .filter(|p| crate::core::firewall::program_block_rule_base(p) == base).collect();
+                                for p in promised { self.forget_program_lift(&p); }
+                                self.fw_worker.submit_program_op(FwOp::LiftRules, &base, FwOrigin::RuleViewer);
                             }
                             // Through the action path: recorded in HISTORY, undoable.
                             if let Some(a) = reopen { self.run_action(a); }
@@ -12063,8 +16825,10 @@ impl eframe::App for ThoughtSlayerApp {
                                 AlertAction::ClearEntry(i)   => self.alerts.remove_entry(i),
                                 AlertAction::CopyMessage(m)  => ui.ctx().copy_text(m),
                                 AlertAction::CopyIp(ip)      => ui.ctx().copy_text(ip),
-                                AlertAction::MarkFriend(ip)  => self.reclassify_ip(&ip, Classification::Friend),
-                                AlertAction::MarkFoe(ip)     => self.reclassify_ip(&ip, Classification::Foe),
+                                // The same path as every other mark: stored on
+                                // the friend / foe list, not just painted on rows.
+                                AlertAction::MarkFriend(ip)  => self.table.pending_actions.push(TableAction::MarkFriend(ip)),
+                                AlertAction::MarkFoe(ip)     => self.table.pending_actions.push(TableAction::MarkFoe(ip)),
                                 AlertAction::FilterProcess(p) => self.table.search = p,
                                 AlertAction::Explain(id)      => self.explain(id),
                             }
@@ -12072,7 +16836,6 @@ impl eframe::App for ThoughtSlayerApp {
                     }
                     BottomTab::Incidents => self.show_incidents_tab(ui),
                     BottomTab::Log       => self.show_log_tab(ui),
-                    BottomTab::Map       => self.show_map_tab(ui),
                     BottomTab::Graph     => self.show_graph_tab(ui),
                     BottomTab::Timeline  => self.show_timeline_tab(ui),
                     BottomTab::Devices   => self.show_devices_tab(ui),
@@ -12082,17 +16845,81 @@ impl eframe::App for ThoughtSlayerApp {
             });
         } // end MONITOR-only bottom-tabs panel
 
+        // The inspector docks at the right (MONITOR / MAP), beside the table.
+        if self.view == MainView::Map { self.show_inspect_panel(ctx, None); }
+        if self.view == MainView::Map { self.show_map_rail(ctx); }
+
         // Central panel — the live connection table (MONITOR) or the full-window
         // DASHBOARD hub, depending on the top-level view.
         egui::CentralPanel::default()
             .frame(egui::Frame::default()
-                .fill(egui::Color32::from_rgb(3, 3, 3))
+                .fill(theme::COLOR_BG)
                 .inner_margin(egui::Margin { left: 10.0, right: 10.0, top: 6.0, bottom: 4.0 }))
             .show(ctx, |ui| {
                 match self.view {
-                    MainView::Monitor => self.table.show(ui, &self.records, &self.conn_history, &self.freezer.frozen_pids()),
+                    MainView::Monitor => {
+                        // The bar runs edge to edge (out past the panel margin).
+                        let mut r = ui.available_rect_before_wrap();
+                        r.min.x -= 10.0; r.max.x += 10.0; r.min.y -= 6.0;
+                        ui.allocate_ui_at_rect(r, |ui| self.show_monitor_bar(ui));
+                        let mut body = ui.available_rect_before_wrap();
+                        body.min.x -= 10.0; body.max.x += 10.0; body.max.y += 4.0;
+                        let mut area = body;
+                        ui.allocate_ui_at_rect(body, |ui| {
+                        self.show_inspect_panel(ctx, Some(ui));
+                        area = ui.available_rect_before_wrap();
+                        let frozen = self.freezer.frozen_pids();
+                        self.table.elevated = self.is_elevated;
+                        self.table.replaying = self.replay_at.is_some();
+                        self.table.keys_off = self.palette.is_open() || self.block_confirm.is_some() || self.close_prompt
+                            || self.quit_prompt || self.confirm_clear.is_some() || self.fw_clear_all_confirm;
+                        let tc = TableCtx { sparklines: &self.conn_history, frozen: &frozen, hosts: &self.dns_cache };
+                        match (&self.replay_rows, &self.monitor_hold) {
+                            (Some((_, _, rows)), _) => self.table.show(ui, rows, &tc),
+                            (None, Some(held)) => self.table.show(ui, held, &tc),
+                            (None, None) => self.table.show(ui, &self.records, &tc),
+                        }
+                        });
+                        // A replay is read-only: copying and explaining work; acting on
+                        // the past (block, freeze, trust…) would act on today.
+                        if self.replay_at.is_some() {
+                            let (keep, refused): (Vec<TableAction>, Vec<TableAction>) = self.table.take_actions().into_iter()
+                                .partition(|a| matches!(a, TableAction::CopyIP(_) | TableAction::Explain(_) | TableAction::FindInLog(_)));
+                            self.table.pending_actions.extend(keep);
+                            if !refused.is_empty() {
+                                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+                                self.push_toast("Replay is read-only \u{2014} press Esc (or LIVE) to act on what is connected now", theme::SEV_MEDIUM, now);
+                            }
+                            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && ctx.memory(|m| m.focused().is_none()) {
+                                self.replay_at = None;
+                                self.replay_rows = None;
+                            }
+                        }
+                        let shown = self.table.filter_records(self.shown_rows(), &self.dns_cache).len();
+                        // An empty view says why it's empty (calm, not blank).
+                        if shown == 0 && self.replay_at.is_some() {
+                            let (head, why) = if self.shown_rows().is_empty() {
+                                ("NOTHING OPEN THEN", "The connection log has nothing open at this moment \u{2014} ThoughtSlayer may not have been running. Pick a busier moment on the strip.")
+                            } else {
+                                ("NO MATCHES THEN", "Nothing open at this moment matches the filter or search.")
+                            };
+                            self.show_empty_filter(ui, area, head, why);
+                        } else if shown == 0 && !self.records.is_empty() {
+                            let (head, why) = match (self.table.filter, self.table.search.trim().is_empty()) {
+                                (FilterMode::FoesOnly, true) => ("\u{25CF} NO FOES", "Nothing on this PC is talking to anything on a threat list, or acting like it."),
+                                (FilterMode::Unexplained, true) => ("\u{25CF} NOTHING UNKNOWN", "Every live connection is explained by its evidence or by a list."),
+                                (FilterMode::Listening, true) => ("\u{25CF} NO OPEN DOORS", "No program is waiting for connections from outside."),
+                                (FilterMode::FriendsOnly, true) => ("NO FRIENDS YET", "Mark an address as a friend from its row or the inspector."),
+                                (FilterMode::IntelHits, true) => ("\u{25CF} NOTHING ON A THREAT LIST", "No live address is on a downloaded threat list."),
+                                (FilterMode::PolicyViolations, true) => ("\u{25CF} NO POLICY BREAKS", "Every program is keeping to its Zero-Trust policy."),
+                                (_, false) => ("NO MATCHES", "Nothing matches the search. Clear it, or try a program name, an address or a country."),
+                                _ => ("NOTHING HERE", "No live connection matches this filter."),
+                            };
+                            self.show_empty_filter(ui, area, head, why);
+                        }
+                    }
                     MainView::Dashboard => self.show_dashboard_tab(ui),
-                    MainView::Map => self.show_map_tab(ui),
+                    MainView::Map => self.show_map_view(ui),
                     MainView::Actions => {
                         let cases = self.action_cases();
                         let open: Vec<Case> = cases.iter().filter(|c| !self.dismissals.hides(c)).cloned().collect();
@@ -12101,12 +16928,11 @@ impl eframe::App for ThoughtSlayerApp {
                         let pending = self.action_view.pending_confirm().cloned();
                         let impact: Vec<String> = match pending {
                             Some(a) => {
-                                let key = a.label();
                                 match &self.impact_cache {
-                                    Some((k, v)) if *k == key => v.clone(),
+                                    Some((k, v)) if *k == a => v.clone(),
                                     _ => {
                                         let v = ac::impact_lines(&a, &self.impact_input(&a));
-                                        self.impact_cache = Some((key, v.clone()));
+                                        self.impact_cache = Some((a, v.clone()));
                                         v
                                     }
                                 }
@@ -12114,14 +16940,65 @@ impl eframe::App for ThoughtSlayerApp {
                             None => { self.impact_cache = None; Vec::new() }
                         };
                         let now_u = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
-                        let selected = self.action_view.selected_case().map(str::to_string);
-                        let (timeline, consequence, freeze) = match selected.as_ref().and_then(|s| open.iter().find(|c| &c.id == s)) {
-                            Some(c) => { let c = (*c).clone(); self.case_extras(&c, now_u) }
-                            None => (Vec::new(), None, None),
+                        let selected = self.action_view.selected_case().map(str::to_string)
+                            .or_else(|| open.first().map(|c| c.id.clone()));
+                        let sel_case = selected.as_ref().and_then(|s| open.iter().find(|c| &c.id == s)).cloned();
+                        let freeze = sel_case.as_ref().and_then(|c| self.case_freeze(c));
+                        // The selected case's facts, signed, and what its
+                        // recommended action would touch.
+                        let evidence: Vec<(i16, String)> = match &sel_case {
+                            Some(c) => self.case_evidence(c),
+                            None => Vec::new(),
                         };
+                        let rec_touch: Vec<String> = match &sel_case {
+                            Some(c) => {
+                                let key = (c.id.clone(), self.records_gen);
+                                match &self.rec_touch_cache {
+                                    Some((k, v)) if *k == key => v.clone(),
+                                    _ => {
+                                        let acts = ac::actions_for(c);
+                                        let v: Vec<String> = ac::recommend(c, &acts)
+                                            .map(|(i, _)| ac::impact_lines(&acts[i], &self.impact_input(&acts[i])).into_iter().take(2).collect())
+                                            .unwrap_or_default();
+                                        self.rec_touch_cache = Some((key, v.clone()));
+                                        v
+                                    }
+                                }
+                            }
+                            None => Vec::new(),
+                        };
+                        let handled_today = {
+                            use chrono::{Local, TimeZone};
+                            let today = Local::now().date_naive();
+                            self.action_history.recent().filter(|r| Local.timestamp_opt(r.ts as i64, 0).single()
+                                .map_or(false, |d| d.date_naive() == today)).count()
+                        };
+                        let lists_note = match self.tracker.threat_intel.as_deref().and_then(|t| t.oldest_file_age_days()) {
+                            Some(d) => format!("last: {:.0} days ago \u{00B7} offline files", d),
+                            None => "none loaded yet".to_string(),
+                        };
+                        // The plate under the cards (board E), lit round the selected case.
+                        {
+                            let plate = ui.max_rect().expand2(egui::vec2(10.0, 6.0));
+                            let panels: Vec<egui::Rect> = self.plate_rects.iter().copied().filter(|r| plate.intersects(*r)).collect();
+                            let ptr = ui.input(|i| i.pointer.hover_pos());
+                            crate::ui::crt::paint_plate(ui.painter(), plate, &panels, None, ptr);
+                        }
                         let geoip = self.geoip_status(now_u);
                         let hostnames = self.hostname_status();
+                        // Re-read the task while the page is open (someone may
+                        // have changed it in Task Scheduler).
+                        if now_u - self.autostart_read_at > 10.0 {
+                            self.autostart_read_at = now_u;
+                            self.autostart.ask(None);
+                        }
+                        use crate::core::autostart::State as Auto;
+                        let autostart_words = self.autostart_state.words();
                         let cx = AcContext {
+                            autostart: &autostart_words,
+                            autostart_on: self.autostart_state == Auto::On,
+                            autostart_exists: matches!(self.autostart_state, Auto::On | Auto::Disabled | Auto::Elsewhere(_)),
+                            autostart_block: self.autostart_block.as_deref(),
                             hostnames_on: self.dns.is_enabled(),
                             hostnames: &hostnames,
                             cases: &open,
@@ -12135,8 +17012,13 @@ impl eframe::App for ThoughtSlayerApp {
                             impact: &impact,
                             suggestions: &suggestions,
                             rules: self.tuning.rules(),
-                            timeline: &timeline,
-                            consequence: consequence.as_deref(),
+                            evidence: &evidence,
+                            rec_touch: &rec_touch,
+                            handled_today,
+                            decoys: self.deception.bound_ports().len(),
+                            lists_note: &lists_note,
+                            now: now_u,
+                            intro_mode: &self.intro_mode.clone(),
                             freeze: freeze.as_ref(),
                         };
                         let mut reqs = self.action_view.show(ui, &cx);
@@ -12153,6 +17035,22 @@ impl eframe::App for ThoughtSlayerApp {
                             self.preview_check = false;
                             reqs.push(AcRequest::Check);
                         }
+                        if let Some(live_one) = self.preview_inspect.filter(|_| t > 6.0 && !self.records.is_empty()) {
+                            self.preview_inspect = None;
+                            let has_rec = |ip: &str| self.records.iter().any(|r| r.key.remote_addr == ip);
+                            let target = if live_one {
+                                self.records.iter().find(|r| !r.key.remote_addr.is_empty() && r.state == "ESTABLISHED"
+                                    && !crate::utils::net::is_private_ip(&r.key.remote_addr))
+                                    .map(|r| (r.key.remote_addr.clone(), r.process_name.clone()))
+                            } else {
+                                // An address the log remembers but nothing talks to now;
+                                // else a documentation address (RFC 5737) never seen.
+                                self.conn_log.entries().iter().rev().find(|e| !e.remote_addr.is_empty() && !has_rec(&e.remote_addr))
+                                    .map(|e| (e.remote_addr.clone(), e.process_name.clone()))
+                                    .or(Some(("203.0.113.9".to_string(), String::new())))
+                            };
+                            if let Some((ip, process)) = target { reqs.push(AcRequest::Run(Action::Inspect { ip, process })); }
+                        }
                         if self.preview_rdns_off && t > 12.0 {
                             self.preview_rdns_off = false;
                             reqs.push(AcRequest::Run(Action::SetHostnameLookups(false)));
@@ -12162,6 +17060,11 @@ impl eframe::App for ThoughtSlayerApp {
                                 AcRequest::Run(a)  => self.run_action(a),
                                 AcRequest::Undo(id) => self.undo_action(id),
                                 AcRequest::Check => { let t = ui.input(|i| i.time); self.run_safety_check(t); }
+                                AcRequest::SetIntro(m) => {
+                                    self.intro_mode = m.to_string();
+                                    self.save_session_state();
+                                    self.action_view.note = Some((format!("Intro: {} (from the next start)", m), true));
+                                }
                             }
                         }
                     }
@@ -12194,18 +17097,17 @@ impl eframe::App for ThoughtSlayerApp {
         ));
         paint_scanlines(&painter, screen_rect);
 
-        // Hazard tape border
-        paint_hazard_border(&painter, screen_rect);
+        // A hairline window edge (frameless window).
+        painter.rect_stroke(screen_rect.shrink(0.5), 0.0, egui::Stroke::new(1.0_f32, theme::COLOR_HAIR_2));
 
         // ── Confirm-clear dialog (egui::Window, Modal not in 0.28.1) ──
         let mut clear_confirmed = false;
         let mut clear_cancelled = false;
-        if self.confirm_clear {
-            let target = match self.bottom_tab {
+        if let Some(tab) = self.confirm_clear {
+            let target = match tab {
                 BottomTab::Alerts    => "alert panel",
                 BottomTab::Incidents => "incidents",
                 BottomTab::Log       => "connection log",
-                BottomTab::Map       => "map",
                 BottomTab::Graph     => "graph",
                 BottomTab::Timeline  => "timeline",
                 BottomTab::Devices   => "device roster",
@@ -12220,60 +17122,45 @@ impl eframe::App for ThoughtSlayerApp {
                 .collapsible(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .frame(
-                    egui::Frame::window(&ctx.style())
-                        .fill(egui::Color32::from_rgb(18, 16, 10))
-                        .stroke(egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(180, 55, 55)))
-                        .inner_margin(egui::Margin::same(18.0)),
+                    theme::panel_frame()
+                        .stroke(egui::Stroke::new(1.0_f32, theme::SEV_CRITICAL.gamma_multiply(0.55)))
+                        .inner_margin(egui::Margin::same(20.0))
+                        .shadow(egui::epaint::Shadow { offset: egui::vec2(0.0, 18.0), blur: 50.0, spread: 0.0,
+                            color: egui::Color32::from_black_alpha(180) }),
                 )
                 .show(ctx, |ui: &mut egui::Ui| {
-                    ui.set_min_width(300.0);
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new("\u{26A0}  CONFIRM CLEAR")
-                            .color(egui::Color32::from_rgb(220, 65, 65))
-                            .monospace().size(13.0).strong());
-                    });
-                    ui.add_space(10.0);
-                    ui.label(egui::RichText::new(format!("Clear ALL entries in the {}?", target))
-                        .monospace().size(10.5).color(theme::COLOR_TEXT));
-                    ui.label(egui::RichText::new("This action cannot be undone.")
-                        .monospace().size(9.5).color(theme::COLOR_TEXT_DIM));
-                    ui.add_space(14.0);
+                    ui.set_width(420.0);
+                    ui.spacing_mut().item_spacing.y = 10.0;
                     ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new(
-                            egui::RichText::new("YES, CLEAR")
-                                .color(egui::Color32::from_rgb(220, 65, 65))
-                                .monospace().size(10.0),
-                        ).fill(egui::Color32::from_rgb(35, 12, 12))
-                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(160, 50, 50))))
-                        .clicked() {
-                            clear_confirmed = true;
-                        }
-                        ui.add_space(10.0);
-                        if ui.add(egui::Button::new(
-                            egui::RichText::new("CANCEL")
-                                .color(egui::Color32::from_rgb(160, 145, 70))
-                                .monospace().size(10.0),
-                        ).fill(egui::Color32::from_rgb(18, 18, 10))
-                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(60, 55, 35))))
-                        .clicked() {
-                            clear_cancelled = true;
-                        }
+                        theme::sev_tag(ui, "can't be undone", theme::SEV_CRITICAL);
                     });
+                    ui.label(egui::RichText::new(format!("Clear everything in the {}?", target))
+                        .font(theme::strong(theme::FS_LG + 1.0)).color(theme::COLOR_TEXT));
+                    ui.add(egui::Label::new(egui::RichText::new("Every entry goes now. Nothing about the connections themselves changes, and new entries keep arriving.")
+                        .font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_2)).wrap());
                     ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if theme::button(ui, theme::Btn::Danger, &format!("Clear the {}", target), false, true).clicked() {
+                                clear_confirmed = true;
+                            }
+                            if theme::button(ui, theme::Btn::Secondary, "Cancel", false, true).clicked() {
+                                clear_cancelled = true;
+                            }
+                        });
+                    });
                 });
         }
         if clear_confirmed {
-            match self.bottom_tab {
-                BottomTab::Alerts    => self.alerts.clear(),
-                BottomTab::Log       => self.conn_log.clear(),
-                BottomTab::Incidents => self.correlation.clear(),
-                BottomTab::Map | BottomTab::Graph | BottomTab::Timeline | BottomTab::Devices
-                | BottomTab::Policy | BottomTab::Exposure => {}
+            match self.confirm_clear.take() {
+                Some(BottomTab::Alerts)    => self.alerts.clear(),
+                Some(BottomTab::Log)       => self.conn_log.clear(),
+                Some(BottomTab::Incidents) => self.correlation.clear(),
+                _ => {}
             }
-            self.confirm_clear = false;
         } else if clear_cancelled {
-            self.confirm_clear = false;
+            self.confirm_clear = None;
         }
 
         // ── Preset save dialog (F9) ────────────────────────────────
@@ -12292,7 +17179,7 @@ impl eframe::App for ThoughtSlayerApp {
                 .show(ctx, |ui| {
                     ui.set_min_width(280.0);
                     ui.label(egui::RichText::new("Save current filter as preset:")
-                        .monospace().size(10.0).color(theme::COLOR_TEXT));
+                        .monospace().size(theme::FS_SM).color(theme::COLOR_TEXT));
                     ui.add_space(6.0);
                     let resp = ui.add(egui::TextEdit::singleline(&mut buf)
                         .desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
@@ -12300,8 +17187,8 @@ impl eframe::App for ThoughtSlayerApp {
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { save_it = true; }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.button(egui::RichText::new("SAVE").monospace().size(10.0)).clicked() { save_it = true; }
-                        if ui.button(egui::RichText::new("CANCEL").monospace().size(10.0)).clicked() { cancel_it = true; }
+                        if ui.button(egui::RichText::new("SAVE").monospace().size(theme::FS_SM)).clicked() { save_it = true; }
+                        if ui.button(egui::RichText::new("CANCEL").monospace().size(theme::FS_SM)).clicked() { cancel_it = true; }
                     });
                 });
             if save_it && !buf.trim().is_empty() {
@@ -12328,13 +17215,27 @@ impl eframe::App for ThoughtSlayerApp {
 
         // Zero-Trust enforce + firewall cleanup confirmations.
         self.show_policy_dialogs(ctx);
+        self.show_close_prompt(ctx);
+        self.show_block_confirm(ctx);
+        if !self.is_elevated { self.show_limited_panel(ctx); } else { self.limited_open = None; }
+        self.show_degraded_panel(ctx);
         self.show_quit_prompt(ctx);
 
-        // Floating inspect window (shown when a remote IP is selected).
-        self.show_inspect_panel(ctx);
 
         // Floating toast notifications (corners).
         self.show_toasts(ctx);
+
+        // The intro's last beat: the plate parts over the app.
+        if !self.boot.is_done() {
+            let v = self.boot_verdict();
+            self.boot.show(ctx, &v);
+        }
+
+        // Ctrl K command palette, over everything.
+        if self.palette.is_open() {
+            let items = self.palette_items();
+            if let Some(cmd) = self.palette.show(ctx, &items) { self.run_palette(cmd, ctx); }
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -12372,6 +17273,197 @@ impl eframe::App for ThoughtSlayerApp {
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_empty_or_error_download_is_not_a_list() {
+        assert!(!feed_looks_usable(""));
+        assert!(!feed_looks_usable("\u{feff}\r\n  "));
+        assert!(!feed_looks_usable("\u{feff}<html><body>429 Too Many Requests</body></html>"));
+        // Short, comment-only and JSON feeds are real feeds.
+        assert!(feed_looks_usable("# no active entries today\n"));
+        assert!(feed_looks_usable("\u{feff}203.0.113.7\t3\n"));
+        assert!(feed_looks_usable("{\"asn\":64496,\"rir\":\"x\"}\n"));
+    }
+
+    #[test]
+    fn a_temporary_blocks_lift_does_not_outlive_the_run() {
+        // Files from earlier versions carry no `temporary`: kept as before.
+        let saved: Vec<TimedLift> = serde_json::from_str(
+            r#"[{"at":1.0,"ip":"203.0.113.7","program":null},
+                {"at":2.0,"ip":"203.0.113.8","program":null,"temporary":true},
+                {"at":3.0,"ip":null,"program":["x.exe","C:\\x.exe"],"temporary":false}]"#).unwrap();
+        let kept = ThoughtSlayerApp::lifts_still_due(saved);
+        assert_eq!(kept.iter().map(|t| t.at).collect::<Vec<_>>(), vec![1.0, 3.0]);
+    }
+
+    #[test]
+    fn freeze_it_never_freezes_a_guess() {
+        let c = |pid: u32, ip: &str| (pid, "update.exe".to_string(), format!("c:\\p{}\\update.exe", pid), ip.to_string());
+        // One process under the name: that one, whatever it talks to.
+        assert_eq!(freeze_target(&[c(10, "1.1.1.1"), c(10, "2.2.2.2")], None).map(|t| t.0), Some(10));
+        // Two processes share the name: only the one talking to the toast's address.
+        let two = [c(10, "1.1.1.1"), c(20, "2.2.2.2")];
+        assert_eq!(freeze_target(&two, Some("2.2.2.2")).map(|t| t.0), Some(20));
+        assert_eq!(freeze_target(&two, None), None, "no address to tell them apart");
+        assert_eq!(freeze_target(&two, Some("9.9.9.9")), None);
+        // Both talk to it: still a guess.
+        assert_eq!(freeze_target(&[c(10, "1.1.1.1"), c(20, "1.1.1.1")], Some("1.1.1.1")), None);
+        assert_eq!(freeze_target(&[], Some("1.1.1.1")), None);
+    }
+
+    // ── Dock event line ────────────────────────────────────────────
+
+    #[test]
+    fn the_dock_names_the_detection_then_what_happened() {
+        let (h, r) = event_head("[T1554] BINARY-SWAP: ExampleApp.exe in a protected folder was replaced (C:\\x) \u{2014} sha256 ab");
+        assert_eq!((h.as_str(), r.as_str()), ("BINARY-SWAP", "ExampleApp.exe in a protected folder was replaced"));
+        let (h, r) = event_head("ANOMALY: vctip.exe reached a new country");
+        assert_eq!((h.as_str(), r.as_str()), ("ANOMALY", "vctip.exe reached a new country"));
+        let (h, r) = event_head("WFP kernel driver not loaded: using poll");
+        assert_eq!((h.as_str(), r.as_str()), ("", "WFP kernel driver not loaded: using poll"), "not a detection name");
+        assert_eq!(list_words(&["a".into(), "b".into(), "c".into()], 3), "a, b and c");
+        assert_eq!(list_words(&["a".into(), "b".into(), "c".into(), "d".into()], 2), "a, b and 2 more");
+        assert_eq!(group_digits(148003), "148,003");
+        assert_eq!(group_digits(42), "42");
+    }
+
+    // ── BATCH4 second audit: containment and the palette ───────────
+
+    /// #6: a held pid whose start time is unknown (then or now) is not held.
+    #[test]
+    fn an_unknown_start_time_is_not_the_held_process() {
+        assert!(same_start(Some(100.0), Some(100.5)));
+        assert!(!same_start(Some(100.0), Some(200.0)), "reused pid");
+        assert!(!same_start(None, Some(100.0)));
+        assert!(!same_start(Some(100.0), None));
+        assert!(!same_start(None, None));
+    }
+
+    /// #4: "its own normal" is what the program name did before this copy
+    /// started — never this copy's own traffic, however long before the
+    /// first signal it ran.
+    #[test]
+    fn containment_normal_leaves_out_this_copys_own_traffic() {
+        use crate::core::connection_log::ConnectionLog;
+        let key = |ip: &str, lp: u16| ConnectionKey { protocol: "TCP".into(), owner: 0, local_addr: "10.0.0.2".into(), local_port: lp,
+                                                      remote_addr: ip.into(), remote_port: 443 };
+        let mut log = ConnectionLog::new();
+        log.add(&key("1.1.1.1", 1), 50, "ESTABLISHED", "evil.exe", "", Classification::Unknown);   // an earlier copy, last week
+        log.add(&key("203.0.113.9", 2), 77, "ESTABLISHED", "evil.exe", "", Classification::Unknown); // this copy's beacon, 20 min before the signal
+        log.add(&key("8.8.8.8", 3), 50, "ESTABLISHED", "evil.exe", "", Classification::Foe);       // FOE then
+        log.add(&key("9.9.9.9", 4), 51, "ESTABLISHED", "other.exe", "", Classification::Unknown);  // another program
+        for (e, at) in log.entries_mut_for_tests().iter_mut().zip([100.0, 900.0, 100.0, 100.0]) { e.timestamp = at; }
+        let names: std::collections::BTreeSet<String> = ["evil.exe".to_string()].into_iter().collect();
+        // This copy (pid 77) started at 800; the first signal came at 2100.
+        let cutoff = containment_cutoff(2100.0, &[(77, Some(800.0))]);
+        assert_eq!(cutoff, 800.0);
+        assert_eq!(containment_cutoff(2100.0, &[(77, None)]), 1980.0, "unknown start: the margin");
+        let got = containment_normal(log.entries().iter(), &names, &[77], cutoff, |_| true);
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), vec!["1.1.1.1".to_string()]);
+        // Even with no known start time, the held pid's own entries never count.
+        let got = containment_normal(log.entries().iter(), &names, &[77], 1980.0, |_| true);
+        assert!(!got.contains("203.0.113.9"));
+    }
+
+    /// #15 and #24: the palette offers what the menus would — no block or
+    /// kick without Administrator (it says so instead), no block of a
+    /// protected program — and only for live targets.
+    #[test]
+    fn the_palette_offers_only_what_the_menus_would() {
+        let mut evil = map_rec("45.9.9.9", 443, 5000, "evil.exe", 900, "ESTABLISHED", Classification::Unknown);
+        evil.process_path = r"C:\Users\a\evil.exe".into();
+        let mut lsass = map_rec("10.0.0.9", 445, 5001, "lsass.exe", 700, "ESTABLISHED", Classification::Unknown);
+        lsass.process_path = r"C:\Windows\System32\lsass.exe".into();
+        let recs = vec![evil, lsass];
+        let acts = |verb: &str, target: &str, elevated: bool| palette_verb_items(verb, target, &recs, elevated, |_| false)
+            .into_iter().map(|(_, _, a)| a).collect::<Vec<_>>();
+        assert!(matches!(acts("block", "evil", true)[..], [TableAction::AskBlockProgram(_)]));
+        assert!(matches!(acts("block", "evil", false)[..], [TableAction::NeedsAdmin(_)]), "no Administrator: says so");
+        assert!(matches!(acts("kick", "evil", false)[..], [TableAction::NeedsAdmin(_)]));
+        assert!(matches!(acts("kick", "evil", true)[..], [TableAction::KickConnection(_)]));
+        assert!(acts("block", "lsass", true).is_empty(), "protected: not offered");
+        assert!(acts("freeze", "lsass", true).is_empty());
+        assert!(matches!(acts("block", "45.9.9.9", true)[..], [TableAction::AskBlock(_)]));
+        assert!(matches!(acts("block", "45.9.9.9", false)[..], [TableAction::NeedsAdmin(_)]));
+        for verb in ["block", "inspect", "log"] {
+            assert!(acts(verb, "198.51.100.7", true).is_empty(), "{verb}: an address nothing uses now isn't offered");
+        }
+        assert!(acts("block", "nothing-running", true).is_empty());
+    }
+
+    /// Round 2, N1: an inherited violation is told once per (pid, address);
+    /// later ones are counted on that one alert. Bounded.
+    #[test]
+    fn inherited_cuts_are_told_once_per_pid_and_address() {
+        let mut t = InheritedTold::default();
+        let k = told_key("app.exe", "curl.exe", "45.9.9.9");
+        assert!(!t.told(&k));
+        t.first(k.clone(), Some(7), "CUT line".into(), true, 1.0);
+        assert!(t.told(&k));
+        // Round 3, N1/R5: a NEW curl.exe child for the next try (another pid) is
+        // the same key — names, any case — not a new first.
+        assert!(t.told(&told_key("APP.exe", "Curl.exe", "45.9.9.9")));
+        assert!(!t.told(&told_key("app.exe", "curl.exe", "45.9.9.8")) && !t.told(&told_key("app.exe", "wget.exe", "45.9.9.9"))
+            && !t.told(&told_key("other.exe", "curl.exe", "45.9.9.9")), "another address, program or ancestor is told on its own");
+        assert_eq!(t.again(&k, Some(true), 2.0), Some((7, "CUT line \u{00B7} 1 more try since, 1 cut".to_string())));
+        assert_eq!(t.again(&k, Some(false), 3.0).unwrap().1, "CUT line \u{00B7} 2 more tries since, 1 cut");
+        let m = told_key("tool.exe", "x.exe", "1.1.1.1");
+        t.first(m.clone(), Some(8), "FOE line".into(), false, 1.0);
+        assert_eq!(t.again(&m, None, 2.0).unwrap().1, "FOE line \u{00B7} 1 more try since");
+        for i in 0..2000u32 { t.first(told_key("p.exe", &format!("c{i}.exe"), "2.2.2.2"), None, String::new(), true, 10.0 + i as f64); }
+        assert!(t.by.len() <= InheritedTold::MAX);
+    }
+
+    /// Round 4: IN PLAIN WORDS agrees with "Worth a look".
+    #[test]
+    fn plain_words_agree_with_worth_a_look() {
+        let worth = unknown_plain_words("curl.exe", "Wikimedia", " in US", true);
+        assert!(!worth.contains("Ordinary traffic") && !worth.contains("becomes Routine"), "{worth}");
+        assert!(worth.contains("count against it"), "{worth}");
+        let plain = unknown_plain_words("curl.exe", "Wikimedia", " in US", false);
+        assert!(plain.contains("Ordinary traffic") && plain.contains("becomes Routine"), "{plain}");
+    }
+
+    /// Round 4: an empty replayed moment says it is the log, not a live
+    /// check, and offers no button that does nothing.
+    #[test]
+    fn an_empty_replayed_moment_says_what_is_true() {
+        let (sub, button) = empty_view_words(Some("Fri 23:18:00"), 0, 0.5, 148_003, 35);
+        assert!(sub.contains("Replaying Fri 23:18:00 from the connection log") && !sub.contains("Checked"), "{sub}");
+        assert!(button.is_none(), "nothing to show: no button");
+        assert_eq!(empty_view_words(Some("Fri 23:18:00"), 5, 0.5, 0, 0).1.as_deref(), Some("Show all 5 connections open then"));
+        let (sub, button) = empty_view_words(None, 94, 0.5, 148_003, 35);
+        assert_eq!(sub, "Checked just now against 148,003 entries and 35 detectors.");
+        assert_eq!(button.as_deref(), Some("Show all 94 connections"));
+    }
+
+    /// Round 4: a past conversation is never put on System Idle (pid 0): the
+    /// same connection's earlier entry names the program, else nobody.
+    #[test]
+    fn a_past_conversation_is_never_system_idles() {
+        use crate::core::connection_log::ConnectionLog;
+        let key = |lp: u16| ConnectionKey { protocol: "TCP".into(), owner: 0, local_addr: "10.0.0.2".into(), local_port: lp,
+                                           remote_addr: "74.151.238.100".into(), remote_port: 443 };
+        let mut log = ConnectionLog::new();
+        log.add(&key(1), 4321, "ESTABLISHED", "Teams.exe", "", Classification::Unknown);
+        log.add(&key(1), 0, "TIME_WAIT", "System Idle", "", Classification::Unknown);   // parked after it let go
+        log.add(&key(2), 0, "TIME_WAIT", "System Idle", "", Classification::Unknown);   // nothing earlier for this one
+        let es = log.entries();
+        assert!(parked_owner(&es[1]) && !parked_owner(&es[0]));
+        assert_eq!(past_owner(es.iter(), &es[1]).as_deref(), Some("Teams.exe"));
+        assert_eq!(past_owner(es.iter(), &es[2]), None);
+        assert_eq!(past_owner(es.iter(), &es[0]).as_deref(), Some("Teams.exe"));
+    }
+
+    /// Round 2, N5: "CUT" only when the kick worked; otherwise why not.
+    #[test]
+    fn an_inherited_cut_says_cut_only_when_it_was() {
+        let (line, toast) = inherited_cut_words(true, "45.9.9.9", "curl.exe", true, "killed", "egress denied");
+        assert!(line.contains("CUT") && line.contains("connection cut") && toast.starts_with("\u{1F6AB} CUT:"), "{line} / {toast}");
+        let (line, toast) = inherited_cut_words(true, "45.9.9.9", "curl.exe", false, "needs Administrator", "egress denied");
+        assert!(!line.contains("CUT") && !toast.contains("\u{1F6AB} CUT"), "{line} / {toast}");
+        assert!(line.contains("couldn't cut it: needs Administrator") && toast.contains("NOT CUT"), "{line} / {toast}");
+    }
+
     // ── Session meta ────────────────────────────────────────────────
 
     #[test]
@@ -12393,7 +17485,7 @@ mod tests {
 
     fn map_rec(ip: &str, port: u16, lport: u16, process: &str, pid: u32, state: &str, cls: Classification) -> ConnectionRecord {
         ConnectionRecord {
-            key: ConnectionKey { protocol: "TCP".into(), local_addr: "10.0.0.2".into(), local_port: lport,
+            key: ConnectionKey { protocol: "TCP".into(), owner: 0, local_addr: "10.0.0.2".into(), local_port: lport,
                                  remote_addr: ip.into(), remote_port: port },
             pid, state: state.into(), classification: cls, process_name: process.into(),
             process_path: String::new(), parent_process_name: String::new(),
@@ -12409,7 +17501,7 @@ mod tests {
     fn map_node(ip: &str, process: &str, live: bool, cls: Classification) -> MapNode {
         MapNode { lat: 0.0, lon: 0.0, cls, ip: ip.into(), process: process.into(), org: "AS1 Org".into(),
                   country: "US".into(), live, conns: 0, approx: false, accuracy_km: 0, routine: false, up_bps: 0.0, down_bps: 0.0,
-                  inbound: false, focused: false, focus_conns: 0, focus_bps: 0.0 }
+                  inbound: false, focused: false, focus_conns: 0, focus_bps: 0.0, last_seen: 0.0 }
     }
 
     #[test]
@@ -12467,6 +17559,63 @@ mod tests {
         e.port = 0; e.pid = 0; e.since = 0.0; e.live = false; e.state = "recent".into();
         let t = map_menu_row_text(&e, 1125.0);
         assert!(t.starts_with('\u{25CB}') && t.contains("recent") && !t.contains(":0"), "{t}");
+    }
+
+    #[test]
+    fn map_pick_card_describes_the_one_connection() {
+        let mut r = map_rec("35.186.224.24", 443, 50000, "ExampleApp.exe", 25268, "ESTABLISHED", Classification::Unknown);
+        r.geo = crate::core::models::GeoInfo { country_code: "US".into(), country_name: "United States".into(),
+            city: "Kansas City".into(), asn: "AS64500 Example Net".into(), ..Default::default() };
+        r.signer = "Example Corp".into();
+        r.tx_bytes = 2048;
+        r.evidence.factors = vec![crate::core::evidence::Factor { weight: 20, text: "signed by Example Corp".into() },
+                                  crate::core::evidence::Factor { weight: -10, text: "a network new to this PC".into() }];
+        let p = MapPick { ip: r.key.remote_addr.clone(), process: "ExampleApp.exe".into(), pid: 25268, port: 443 };
+        let c = map_pick_card(&p, Some(&r), None, &r.geo, Some("lb.example.net"), None, true, 6);
+        assert_eq!(c.title, "lb.example.net :443");
+        assert!(c.plain.starts_with("ExampleApp.exe talks to Example Net in Kansas City."), "{}", c.plain);
+        assert!(c.plain.ends_with("nothing explains it yet."), "{}", c.plain);
+        let fact = |k: &str| c.facts.iter().find(|(kk, _)| *kk == k).map(|(_, v)| v.clone());
+        assert_eq!(fact("program").as_deref(), Some("ExampleApp.exe \u{00B7} PID 25268"));
+        assert_eq!(fact("publisher").as_deref(), Some("Example Corp"));
+        assert_eq!(fact("address").as_deref(), Some("35.186.224.24"), "the name is the title, so the address is a fact");
+        assert_eq!(fact("network").as_deref(), Some("AS64500 Example Net"));
+        assert_eq!(c.stats[0], ("state", "open".to_string()));
+        assert_eq!(c.why.len(), 2);
+        assert_eq!(c.inspect, Some(("35.186.224.24".into(), "ExampleApp.exe".into())));
+        assert_eq!((c.whole, c.search.as_str()), (Some(6), "35.186.224.24"));
+        // Without ETW byte counts the card says it doesn't know, not "0 B".
+        let c = map_pick_card(&p, Some(&r), None, &r.geo, None, None, false, 6);
+        assert_eq!(c.stats[1].1, "\u{2014}");
+        assert_eq!(c.title, "35.186.224.24 :443");
+    }
+
+    #[test]
+    fn map_pick_card_says_when_a_connection_ended() {
+        let e: crate::core::connection_log::LogEntry = serde_json::from_value(serde_json::json!({
+            "entry_id": 1, "timestamp": 1000.0, "remote_addr": "34.149.66.165", "remote_port": 443,
+            "local_addr": "10.0.0.2", "local_port": 50001, "protocol": "TCP", "pid": 9740,
+            "process_name": "claude.exe", "state": "CLOSED", "classification": "Unknown",
+            "duration": 60.0, "geo": null, "still_active": false })).expect("log entry");
+        let p = MapPick { ip: "34.149.66.165".into(), process: "claude.exe".into(), pid: 9740, port: 443 };
+        let c = map_pick_card(&p, None, Some(&e), &Default::default(), None, None, true, 1);
+        assert!(c.plain.contains("; it ended at "), "{}", c.plain);
+        assert_eq!(c.stats[0].1, "ended");
+        assert_eq!(c.stats[1].1, "\u{2014}", "the log keeps no byte counts");
+        assert!(c.facts.iter().all(|(k, _)| *k != "publisher"), "no record, no signature claim");
+    }
+
+    #[test]
+    fn place_words_read_as_a_sentence() {
+        use crate::core::infra::Infra;
+        assert_eq!(place_words("Google LLC", Some(Infra::Cloud), "Kansas City", "United States"), "Google LLC cloud in Kansas City");
+        assert_eq!(place_words("", Some(Infra::Hosting), "", "Germany"), "A rented server in Germany");
+        assert_eq!(place_words("", None, "", ""), "A server in an unknown place");
+        assert_eq!(lower_article("A rented server in X"), "a rented server in X");
+        assert_eq!(lower_article("Google LLC cloud"), "Google LLC cloud");
+        assert_eq!(asn_org("AS15169 Google LLC"), "Google LLC");
+        assert_eq!(verdict_words(theme::Mark::Foe, Some("on a blocklist.")), " on a blocklist.");
+        assert_eq!(verdict_words(theme::Mark::Friend, None), "");
     }
 
     #[test]

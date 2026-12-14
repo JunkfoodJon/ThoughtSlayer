@@ -7,3 +7,4 @@ pub mod wake;
 pub mod rate;
 pub mod perf;
 pub mod frame_cap;
+pub mod instance;

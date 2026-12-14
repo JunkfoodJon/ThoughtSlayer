@@ -9,3 +9,4 @@ pub mod grid;
 pub mod field_guide;
 pub mod action_center;
 pub mod icons;
+pub mod palette;

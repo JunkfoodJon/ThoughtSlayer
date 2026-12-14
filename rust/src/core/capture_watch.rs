@@ -17,9 +17,11 @@
 //!   program gets no such pass). Stalkerware runs hidden and sends; a call
 //!   shows a window, and a voice-only call sends less than the threshold.
 //!
-//! Idle cost is zero: the worker sleeps on `RegNotifyChangeKeyValue`; while
-//! something is in use it also re-checks every 10 s that the program is still
-//! running (a crashed program never writes its Stop time).
+//! Idle cost is near zero: the worker waits on `RegNotifyChangeKeyValue` and
+//! re-reads the store every 2 s (the notification alone misses camera starts
+//! on Windows 11 — seen live). Each read checks that a desktop program in use
+//! is still running (a crashed program never writes its Stop time); the
+//! process list is taken only then.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Receiver};
@@ -144,6 +146,9 @@ pub struct CaptureCase {
     pub input_ago:      Option<f64>,
     /// (average bytes/s, active seconds) it is sending.
     pub upload:         Option<(u64, usize)>,
+    /// It runs from where programs are installed (not a folder any program
+    /// can write to).
+    pub installed:      bool,
 }
 
 pub const RECENT_INPUT_SECS: f64 = 300.0;
@@ -153,14 +158,20 @@ pub fn judge(c: &CaptureCase) -> Option<(u8, Vec<String>)> {
     let (bps, _) = c.upload?;
     if c.visible_window { return None; }
     if c.input_ago.map_or(false, |a| a < RECENT_INPUT_SECS) { return None; }
-    let trusted_call = call_app(&c.exe) && c.signed == Some(true) && !c.fresh_download;
-    if trusted_call { return None; }
+    // A signed call app does this in a minimized call — but a signature
+    // proves who built it, not who is driving it (a hijacked or injected
+    // browser can stream the microphone too). It is recorded, quietly.
+    let trusted_call = call_app(&c.exe) && c.signed == Some(true) && !c.fresh_download && c.installed;
     let mut why = vec![
         format!("sending about {}/s", crate::utils::net::format_bytes(bps as f64)),
         "with no window on screen".to_string(),
         "and you haven't used it in the last 5 minutes".to_string(),
     ];
     let mut severity = 80;
+    if trusted_call {
+        why.push("a call app (it does this in a minimized call) \u{2014} recorded, not alerted: check it if you aren't in a call".into());
+        return Some((40, why));
+    }
     match c.signed {
         Some(false) => { severity = 90; why.push("unsigned".into()); }
         None => why.push("its signature isn't known yet".into()),
@@ -218,7 +229,8 @@ mod worker {
     const REG_NOTIFY_CHANGE_NAME: u32 = 0x1;
     const REG_NOTIFY_CHANGE_LAST_SET: u32 = 0x4;
     const RRF_RT_QWORD: u32 = 0x48;
-    const INFINITE: u32 = 0xFFFF_FFFF;
+    /// Re-read the store this often whatever the notification does.
+    const POLL_MS: u32 = 2_000;
     const WAIT_TIMEOUT: u32 = 0x102;
     const TH32CS_SNAPPROCESS: u32 = 0x2;
     const STORE: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore";
@@ -296,8 +308,10 @@ mod worker {
         out
     }
 
-    /// Everything in use under one root's consent store.
-    fn read(root: isize, alive: &std::collections::HashSet<String>) -> Vec<InUse> {
+    /// Everything in use under one root's consent store. `alive` (the running
+    /// programs) is taken only when a desktop program reads as in use — the
+    /// process snapshot is the one costly part, and idle reads never need it.
+    pub(super) fn read(root: isize, alive: &mut Option<std::collections::HashSet<String>>) -> Vec<InUse> {
         let mut out = Vec::new();
         for (cap, name) in [(Capability::Microphone, "microphone"), (Capability::Camera, "webcam")] {
             let Some(k) = open(root, &format!(r"{}\{}", STORE, name), KEY_READ) else { continue };
@@ -316,7 +330,7 @@ mod worker {
                     // A program that crashed never wrote its Stop time: only
                     // what is still running counts.
                     let exe = crate::core::identity::exe_name(&path);
-                    if !alive.contains(&exe) { continue; }
+                    if !alive.get_or_insert_with(running).contains(&exe) { continue; }
                     out.push(InUse { cap, app: path, packaged: false, since: filetime_to_unix(a).unwrap_or(0.0) });
                 }
                 unsafe { RegCloseKey(np) };
@@ -344,16 +358,21 @@ mod worker {
         let mut last: Vec<InUse> = Vec::new();
         let mut first = true;
         loop {
-            let alive = running();
-            let now: Vec<InUse> = roots.iter().flat_map(|&(root, _, _)| read(root, &alive)).collect();
+            let mut alive = None;
+            let mut now: Vec<InUse> = Vec::new();
+            for &(root, _, _) in &roots { now.extend(read(root, &mut alive)); }
             if first || now != last {
                 first = false;
                 if tx.send(now.clone()).is_err() { return; }
                 crate::utils::wake::wake();
                 last = now;
             }
-            // Idle: sleep until the store changes. In use: also re-check in 10 s.
-            let timeout = if last.is_empty() { INFINITE } else { 10_000 };
+            // The change notification is not enough: on this Windows 11 the
+            // consent-store writes (camera on: Start, Stop = 0) never signal it
+            // (seen live 2026-10-29: the store read "in use" for 6 s, the event
+            // stayed unset). So re-read every 2 s as well — a few dozen registry
+            // values, and the process list only while something is in use.
+            let timeout = POLL_MS;
             let w = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, timeout) };
             if w != WAIT_TIMEOUT {
                 if let Some(&(_, k, ev)) = roots.get(w as usize) { arm(k, ev); }
@@ -402,7 +421,7 @@ mod tests {
 
     fn case() -> CaptureCase {
         CaptureCase { exe: "svc_audio.exe".into(), signed: Some(false), fresh_download: false,
-                      visible_window: false, input_ago: None, upload: Some((60 * 1024, 10)) }
+                      visible_window: false, input_ago: None, upload: Some((60 * 1024, 10)), installed: true }
     }
 
     #[test]
@@ -426,7 +445,13 @@ mod tests {
         let mut c = case();
         c.exe = "Discord.exe".into();
         c.signed = Some(true);
-        assert!(judge(&c).is_none(), "a signed call app, window closed to the tray");
+        // A signed call app minimized to the tray: recorded quietly (severity
+        // 40, no toast), never skipped — a signature isn't who is driving it.
+        assert_eq!(judge(&c).map(|(s, _)| s), Some(40), "a signed call app, window closed to the tray");
+        // The same name from a folder any program can write to gets no softening.
+        c.installed = false;
+        assert!(judge(&c).map_or(false, |(s, _)| s >= 80));
+        c.installed = true;
         // …but an unsigned or freshly downloaded "Discord.exe" gets no pass.
         c.signed = Some(false);
         assert!(judge(&c).is_some());
@@ -458,5 +483,28 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(got.is_some(), "no first snapshot");
+    }
+
+    /// Live diagnostic: print every snapshot for `TS_CAPTURE_SECS` (default
+    /// 20) — start something that uses the camera or microphone meanwhile.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn live_capture_watch_prints() {
+        let secs: u64 = std::env::var("TS_CAPTURE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+        let w = CaptureWatch::spawn();
+        println!("running: {} {:?}", w.is_running(), w.error);
+        let start = std::time::Instant::now();
+        while start.elapsed().as_secs() < secs {
+            if let Some(s) = w.drain() {
+                println!("{:>5.1} s: {:?}", start.elapsed().as_secs_f64(), s.iter().map(|u| (u.cap, u.app.as_str())).collect::<Vec<_>>());
+            }
+            // The same read without waiting for a change notification.
+            let direct = worker::read(0x8000_0001u32 as i32 as isize, &mut None);
+            if !direct.is_empty() {
+                println!("{:>5.1} s direct: {:?}", start.elapsed().as_secs_f64(), direct.iter().map(|u| (u.cap, u.app.as_str())).collect::<Vec<_>>());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+        }
     }
 }

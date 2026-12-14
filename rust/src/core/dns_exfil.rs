@@ -84,8 +84,11 @@ const LABEL_LEN_THRESHOLD: usize = 30; // a legit hostname label is rarely this 
 /// against the eTLD+1, mirrors `honeypot.rs`'s `safe_asn` allowlist idea.
 /// Kept as a hardcoded default list (not a config file) to control scope;
 /// extend here if a legitimate service starts false-positiving.
-const SAFE_DOMAIN_SUBSTRINGS: &[&str] = &[
-    "akamai", "akadns", "cloudfront.net", "amazonaws.com", "googleapis.com",
+/// Registrable domains (eTLD+1) of big CDNs and clouds whose subdomains look
+/// random by design. Matched exactly: a substring let `evil-akamai.xyz` through.
+const SAFE_DOMAINS: &[&str] = &[
+    "akamai.net", "akamaiedge.net", "akamaihd.net", "akamaized.net", "akamaitechnologies.com",
+    "akamaitech.net", "akadns.net", "cloudfront.net", "amazonaws.com", "googleapis.com",
     "googleusercontent.com", "gstatic.com", "windowsupdate.com", "microsoft.com",
     "office.com", "office365.com", "azureedge.net", "azure.com", "cloudflare.com",
     "fastly.net", "edgekey.net", "edgesuite.net", "doubleclick.net", "msftconnecttest.com",
@@ -177,7 +180,8 @@ impl Default for DnsExfilDetector {
 }
 
 fn is_safe_domain(registrable: &str) -> bool {
-    SAFE_DOMAIN_SUBSTRINGS.iter().any(|s| registrable.contains(s))
+    let r = registrable.trim().trim_end_matches('.').to_ascii_lowercase();
+    SAFE_DOMAINS.iter().any(|s| r == *s)
 }
 
 // ── DGA / NXDOMAIN burst ─────────────────────────────────────────────
@@ -503,5 +507,12 @@ mod tests {
         // a handful of post-gap queries.
         let result = det.observe("labelX.example.org", 100_000.0);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn safe_cdn_domains_match_exactly() {
+        assert!(is_safe_domain("akamaiedge.net") && is_safe_domain("cloudfront.net"));
+        assert!(!is_safe_domain("evil-akamai.xyz"), "a lookalike is not the CDN");
+        assert!(!is_safe_domain("microsoft.com.evil.io"));
     }
 }

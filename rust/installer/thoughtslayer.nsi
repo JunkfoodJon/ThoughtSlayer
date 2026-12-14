@@ -7,7 +7,7 @@
 ; The app keeps its data in <install>\data, protected the same way.
 ;
 ; Nothing is removed silently: the uninstaller asks before deleting your data
-; or ThoughtSlayer's firewall rules, and a silent uninstall (/S) keeps both.
+; or ThoughtSlayer's blocks, and a silent uninstall (/S) keeps both.
 
 Unicode true
 ManifestDPIAware true
@@ -128,6 +128,8 @@ Section "ThoughtSlayer" SecMain
   File "${STAGE}\THIRD_PARTY_NOTICES.md"
   SetOutPath "$INSTDIR\licenses\egui-fonts"
   File "${STAGE}\licenses\egui-fonts\*.txt"
+  SetOutPath "$INSTDIR\licenses\fonts"
+  File "${STAGE}\licenses\fonts\*.txt"
 
   ; Map outlines are program content: always the shipped version.
   SetOutPath "$INSTDIR\data\ne_cache"
@@ -164,13 +166,20 @@ SectionEnd
 Section "Uninstall"
   Call un.WaitNotRunning
 
-  ; Rules ThoughtSlayer added stay unless the user says otherwise: silently
-  ; lifting a block could re-expose them. Every one is named ThoughtSlayer_*.
-  MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "Also remove the Windows Firewall rules ThoughtSlayer created (every rule named ThoughtSlayer_...)?$\r$\n$\r$\nYes lifts the blocks and closed ports you set in ThoughtSlayer.$\r$\nNo leaves them in Windows Firewall, where you can review them." /SD IDNO IDNO keep_rules
-    DetailPrint "Removing ThoughtSlayer_* firewall rules..."
-    nsExec::ExecToLog `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Get-NetFirewallRule -DisplayName 'ThoughtSlayer_*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule"`
-    Pop $0
+  ; Blocks stay unless the user says otherwise: silently lifting one could
+  ; re-expose them. The app asks (before its file is deleted), because it
+  ; holds both kinds: Windows Firewall rules, and its own filtering-platform
+  ; blocks, which that window doesn't show and nothing else here can remove.
+  IfSilent keep_rules
+    ClearErrors
+    ExecWait '"$INSTDIR\${EXE}" --remove-blocks' $0
+    IfErrors 0 +2
+      MessageBox MB_OK|MB_ICONEXCLAMATION "ThoughtSlayer couldn't be started to remove its blocks, so any it made are still in force. Install it again to see and lift them." /SD IDOK
   keep_rules:
+
+  ; The sign-in task (Start with Windows) would point at a file that is gone.
+  nsExec::ExecToLog 'schtasks.exe /Delete /TN ThoughtSlayer /F'
+  Pop $0
 
   ; Its kernel event sessions only outlive the app after a crash.
   nsExec::ExecToLog 'logman.exe stop ThoughtSlayerETW -ets'

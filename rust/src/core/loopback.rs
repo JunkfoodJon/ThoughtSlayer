@@ -37,6 +37,19 @@ const AUTOMATION: &[&str] = &[
     "dotnet.exe",
 ];
 
+/// Language runtimes: dev tools run them, and so do cookie stealers (signed
+/// official builds included). One counts as automation only when an IDE or
+/// a browser driver started it.
+const RUNTIMES: &[&str] = &[
+    "node.exe", "python.exe", "pythonw.exe", "deno.exe", "bun.exe", "java.exe", "javaw.exe", "dotnet.exe",
+];
+
+/// What starts automation on purpose: IDEs and browser drivers.
+const DEV_HOSTS: &[&str] = &[
+    "code.exe", "cursor.exe", "windsurf.exe", "devenv.exe", "idea64.exe", "pycharm64.exe", "webstorm64.exe",
+    "rider64.exe", "zed.exe", "chromedriver.exe", "msedgedriver.exe", "geckodriver.exe", "playwright.exe",
+];
+
 pub fn is_browser(name: &str) -> bool {
     BROWSERS.contains(&name.trim().to_ascii_lowercase().as_str())
 }
@@ -107,7 +120,9 @@ impl LoopbackSentinel {
         if is_browser(&c) || crate::core::process_resolver::is_placeholder_name(&c) { return None; }
         let child_of_browser = client.chain.iter().any(|a| a.eq_ignore_ascii_case(browser));
         if !self.reported.insert((c.clone(), port)) { return None; }
-        let tool = is_automation(&c) && client.signed != Some(false);
+        let runtime = RUNTIMES.contains(&c.as_str());
+        let dev_parent = client.chain.iter().any(|a| DEV_HOSTS.contains(&a.trim().to_ascii_lowercase().as_str()));
+        let tool = is_automation(&c) && client.signed != Some(false) && (!runtime || dev_parent);
         let (severity, loud, why) = if tool || child_of_browser {
             (40, false, "browser automation and debugging tools do this on purpose")
         } else if client.signed == Some(false) {
@@ -155,6 +170,14 @@ mod tests {
         let dev = side(300, "chromedriver.exe", 50200, 9222, false, Some(true), &none);
         let f = s.judge(&dev, bpid, &bname, 9222).unwrap();
         assert!(!f.loud && f.severity == 40);
+        // A signed python / node is a dev tool only when a dev tool started it:
+        // the official signed builds run cookie stealers too.
+        let lone = side(310, "python.exe", 50310, 9222, false, Some(true), &none);
+        assert!(s.judge(&lone, bpid, &bname, 9222).unwrap().loud, "signed python on its own is loud");
+        let ide = vec!["Code.exe".to_string()];
+        let from_ide = side(311, "node.exe", 50311, 9222, false, Some(true), &ide);
+        // (A fresh sentinel: node.exe on 9222 was already reported above, once per client + port.)
+        assert!(!LoopbackSentinel::new().judge(&from_ide, bpid, &bname, 9222).unwrap().loud, "node started by VS Code");
         let chain = vec!["chrome.exe".to_string()];
         let child = side(301, "helper.exe", 50300, 9222, false, Some(true), &chain);
         assert!(!s.judge(&child, bpid, &bname, 9222).unwrap().loud, "the browser's own child");

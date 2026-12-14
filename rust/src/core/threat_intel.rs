@@ -46,6 +46,10 @@ pub struct ThreatIntel {
     /// Malicious autonomous-system numbers (Spamhaus ASN-DROP + variants).
     /// Loaded from any blocklist file whose name contains `asndrop`.
     asn_drop:        HashSet<u32>,
+    /// Addresses the ipsum feed lists on fewer than `IPSUM_MIN_LISTS` source
+    /// lists (address → how many). Not a threat-list hit: a fact about the
+    /// address, with its low confidence stated.
+    weak:            HashMap<String, u8>,
 }
 
 impl ThreatIntel {
@@ -60,6 +64,7 @@ impl ThreatIntel {
             total_entries:   0,
             file_categories: HashMap::new(),
             asn_drop:        HashSet::new(),
+            weak:            HashMap::new(),
         };
         ti.load();
         ti
@@ -78,6 +83,14 @@ impl ThreatIntel {
             Err(_) => return false,
         };
         self.networks.iter().any(|net| net.contains(&addr))
+    }
+
+    /// How many source lists the ipsum feed has `ip_str` on, when that is too
+    /// few to call it a threat (1 or 2) and no other list has it either.
+    pub fn weak_listing(&self, ip_str: &str) -> Option<u8> {
+        if self.weak.is_empty() { return None; }
+        let n = *self.weak.get(&normalize_ip(ip_str))?;
+        (!self.is_threat(ip_str)).then_some(n)
     }
 
     /// Every blocklist file containing `ip_str`, sorted by name (deterministic).
@@ -165,8 +178,10 @@ impl ThreatIntel {
         let mut per_file: HashMap<String, FileIndex> = HashMap::new();
         let mut categories: HashMap<String, String> = HashMap::new();
         let mut asn_drop: HashSet<u32> = HashSet::new();
+        let mut weak: HashMap<String, u8> = HashMap::new();
 
         if !self.dir.is_dir() {
+            self.weak = HashMap::new();
             let _ = fs::create_dir_all(&self.dir);
             self.networks = networks;
             self.bare_ips = bare;
@@ -242,8 +257,18 @@ impl ThreatIntel {
                 }
             }
 
+            // ipsum gives each address the number of source lists it is on,
+            // and its own instructions keep only "at least 3" for blocking.
+            // One or two lists is a weak signal: kept as a fact, not a FOE.
+            let ipsum = fname.to_lowercase().contains("ipsum");
             for raw_line in content.lines() {
                 if let Some(parsed) = parse_line(raw_line) {
+                    if ipsum && !parsed.contains('/') {
+                        if let Some(lists) = ipsum_count(raw_line).filter(|&c| c < IPSUM_MIN_LISTS) {
+                            weak.insert(normalize_ip(&parsed), lists);
+                            continue;
+                        }
+                    }
                     n += 1;
                     if parsed.contains('/') {
                         if let Ok(net) = parsed.parse::<IpNet>() {
@@ -280,6 +305,7 @@ impl ThreatIntel {
         self.per_file = per_file;
         self.total_entries = total;
         self.asn_drop = asn_drop;
+        self.weak = weak;
         (self.source_counts.len(), total)
     }
 
@@ -351,6 +377,21 @@ fn parse_asndrop_line(raw: &str) -> Option<u32> {
 
 // ── Line parsing ───────────────────────────────────────────────────
 
+/// ipsum lists an address as a threat from this many source lists up (the
+/// feed's own "at least 3 (black)lists" for a ready-to-use ban list).
+const IPSUM_MIN_LISTS: u8 = 3;
+
+/// The count column of an ipsum line ("1.2.3.4<TAB>7" → 7): how many source
+/// lists the address is on. None for a comment or a line without one.
+fn ipsum_count(raw: &str) -> Option<u8> {
+    let line = raw.trim_start_matches('\u{FEFF}').trim();
+    if line.is_empty() || line.starts_with('#') { return None; }
+    let mut cols = line.split_whitespace();
+    let (_ip, count) = (cols.next()?, cols.next()?);
+    if cols.next().is_some() { return None; }
+    count.parse::<u32>().ok().map(|c| c.min(255) as u8)
+}
+
 fn parse_line(raw: &str) -> Option<String> {
     // A UTF-8 BOM (PowerShell 5 `Set-Content -Encoding UTF8` writes one)
     // would otherwise corrupt the first entry of every downloaded list.
@@ -397,6 +438,30 @@ fn parse_line(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipsum_addresses_on_one_or_two_lists_are_a_fact_not_a_threat() {
+        assert_eq!(ipsum_count("1.2.3.4\t7"), Some(7));
+        assert_eq!(ipsum_count("\u{FEFF}1.2.3.4\t1"), Some(1));
+        assert_eq!(ipsum_count("# IPsum Threat Intelligence Feed"), None);
+        assert_eq!(ipsum_count("1.2.3.4"), None);
+        let dir = std::env::temp_dir().join(format!("ts_ipsum_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("ipsum.txt"), "# header\n203.0.113.9\t5\n203.0.113.10\t3\n203.0.113.11\t2\n203.0.113.12\t1\n").unwrap();
+        // The same shape in another file is not ipsum: every line counts as before.
+        fs::write(dir.join("other.txt"), "198.51.100.7\t1\n203.0.113.12\n").unwrap();
+        let ti = ThreatIntel::new(&dir);
+        assert!(ti.is_threat("203.0.113.9") && ti.is_threat("203.0.113.10"), "three or more lists: a threat");
+        assert!(!ti.is_threat("203.0.113.11"), "two lists: not a threat-list hit");
+        assert_eq!(ti.weak_listing("203.0.113.11"), Some(2));
+        assert!(ti.is_threat("198.51.100.7"), "only the ipsum file has a count column");
+        // Another list has it outright: that wins, and it is not "weak".
+        assert!(ti.is_threat("203.0.113.12"));
+        assert_eq!(ti.weak_listing("203.0.113.12"), None);
+        assert_eq!(ti.weak_listing("8.8.8.8"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parse_line_handles_ipsum_bom_and_comments() {

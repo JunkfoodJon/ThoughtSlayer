@@ -53,6 +53,10 @@ const SAVE_THROTTLE_SECS: f64 = 15.0;
 pub enum PathClass {
     /// Under the Windows folder (System32, SysWOW64, WinSxS, …).
     System,
+    /// A folder under Windows that standard users can write to
+    /// (`Windows\Tasks`, `Windows\Tracing`, `spool\drivers\color`, …):
+    /// in the Windows folder, but not Windows' own files.
+    WindowsWritable,
     /// Program Files / Program Files (x86).
     ProgramFiles,
     /// Microsoft Store (MSIX) apps under Program Files\WindowsApps.
@@ -83,6 +87,7 @@ impl PathClass {
     pub fn label(self) -> &'static str {
         match self {
             PathClass::System       => "the Windows folder",
+            PathClass::WindowsWritable => "a Windows folder anyone can write to",
             PathClass::ProgramFiles => "Program Files",
             PathClass::WindowsApps  => "Microsoft Store apps",
             PathClass::UserPrograms => "a per-user install folder",
@@ -102,6 +107,7 @@ impl PathClass {
     pub fn tag(self) -> &'static str {
         match self {
             PathClass::System       => "WINDOWS",
+            PathClass::WindowsWritable => "WINDOWS (WRITABLE)",
             PathClass::ProgramFiles => "PROGRAM FILES",
             PathClass::WindowsApps  => "STORE APP",
             PathClass::UserPrograms => "USER INSTALL",
@@ -120,9 +126,17 @@ impl PathClass {
     /// Anyone running as the user (i.e. any malware the user ran) can write
     /// here without an elevation prompt.
     pub fn user_writable(self) -> bool {
-        matches!(self, PathClass::UserAppData | PathClass::Temp | PathClass::Downloads
+        matches!(self, PathClass::UserAppData | PathClass::Temp | PathClass::WindowsWritable | PathClass::Downloads
             | PathClass::UserProfile | PathClass::ProgramData | PathClass::RootFolder
             | PathClass::OtherDrive | PathClass::Network)
+    }
+
+    /// Could something have replaced a file here without an elevation prompt?
+    /// Wider than `user_writable`: a per-user install folder is where programs
+    /// are installed *and* anything the user runs can rewrite it. For checks
+    /// that look for tampering; "is it installed?" keeps `user_writable`.
+    pub fn replaceable(self) -> bool {
+        self.user_writable() || self == PathClass::UserPrograms
     }
 
     /// A location programs are *installed* to (needs an installer, or is
@@ -137,6 +151,17 @@ impl PathClass {
         matches!(self, PathClass::Temp | PathClass::Downloads)
     }
 }
+
+/// Folders under `\windows\` that standard users can write to (BATCH4 audit
+/// #2), relative to the system drive, lower-case, with a trailing `\`.
+const WINDOWS_WRITABLE: &[&str] = &[
+    r"\windows\tasks\", r"\windows\tracing\", r"\windows\registration\crmlog\",
+    r"\windows\system32\tasks\", r"\windows\system32\tasks_migrated\", r"\windows\syswow64\tasks\",
+    r"\windows\system32\spool\drivers\color\", r"\windows\system32\spool\printers\",
+    r"\windows\system32\spool\servers\", r"\windows\system32\com\dmp\", r"\windows\syswow64\com\dmp\",
+    r"\windows\system32\fxstmp\", r"\windows\syswow64\fxstmp\",
+    r"\windows\system32\microsoft\crypto\rsa\machinekeys\",
+];
 
 /// The system drive as a lower-case `"c:"`, from `%SystemDrive%`.
 pub fn system_drive() -> String {
@@ -169,6 +194,7 @@ pub fn classify_path(path: &str, sys_drive: &str) -> PathClass {
     if rest.contains(r"\appdata\local\temp\") || rest.starts_with(r"\windows\temp\") {
         return PathClass::Temp;
     }
+    if WINDOWS_WRITABLE.iter().any(|w| rest.starts_with(w)) { return PathClass::WindowsWritable; }
     if rest.starts_with(r"\windows\") { return PathClass::System; }
     if rest.starts_with(r"\program files\windowsapps\") { return PathClass::WindowsApps; }
     if rest.starts_with(r"\program files\") || rest.starts_with(r"\program files (x86)\") {
@@ -176,7 +202,11 @@ pub fn classify_path(path: &str, sys_drive: &str) -> PathClass {
     }
     if rest.starts_with(r"\programdata\") { return PathClass::ProgramData; }
     if rest.starts_with(r"\users\") {
-        if rest.contains(r"\appdata\local\programs\") { return PathClass::UserPrograms; }
+        // Exactly \users\<name>\appdata\local\programs\ — the same text
+        // deeper down (…\Downloads\AppData\Local\Programs\…) is a path trick
+        // that used to pass as an installed program.
+        let in_profile = rest[r"\users\".len()..].split_once('\\').map(|(_, t)| t).unwrap_or("");
+        if in_profile.starts_with(r"appdata\local\programs\") { return PathClass::UserPrograms; }
         if rest.contains(r"\appdata\") { return PathClass::UserAppData; }
         if rest.contains(r"\downloads\") { return PathClass::Downloads; }
         return PathClass::UserProfile;
@@ -485,7 +515,7 @@ impl IdentityLedger {
     // ── Persistence ────────────────────────────────────────────────
 
     fn load(&mut self) {
-        let Ok(text) = fs::read_to_string(&self.path) else { return };
+        let Some(text) = crate::utils::fsx::read_store(&self.path) else { return };
         match serde_json::from_str::<IdentityFile>(&text) {
             Ok(f) => {
                 self.names = f.names.into_iter()
@@ -532,7 +562,7 @@ fn judge(list: &[Identity], publisher: &str, class: PathClass, now: f64) -> Opti
             .then(a.last_seen.partial_cmp(&b.last_seen).unwrap_or(std::cmp::Ordering::Equal)))?;
     if publisher.is_empty() {
         // The lookalike: a signed program's name on unsigned code.
-        let sev = if class.user_writable() && !usual.class.user_writable() { 85 } else { 80 };
+        let sev = if class.replaceable() && !usual.class.user_writable() { 85 } else { 80 };
         return Some((usual.clone(), sev));
     }
     // Signed by someone else entirely — unless any established signed
@@ -549,6 +579,13 @@ fn judge(list: &[Identity], publisher: &str, class: PathClass, now: f64) -> Opti
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_per_user_install_folder_is_one_exact_place() {
+        assert_eq!(classify_path(r"C:\Users\u\AppData\Local\Programs\App\app.exe", "c:"), PathClass::UserPrograms);
+        // The same words under Downloads are a path trick, not an install.
+        assert_eq!(classify_path(r"C:\Users\u\Downloads\AppData\Local\Programs\Google\Chrome\upd.exe", "c:"), PathClass::UserAppData);
+    }
+
     fn c(p: &str) -> PathClass { classify_path(p, "c:") }
 
     #[test]
@@ -556,6 +593,15 @@ mod tests {
         assert_eq!(c(r"C:\Windows\System32\svchost.exe"), PathClass::System);
         assert_eq!(c(r"c:\windows\syswow64\cmd.exe"), PathClass::System);
         assert_eq!(c(r"C:\Windows\Temp\x.exe"), PathClass::Temp);
+        // Folders under Windows that standard users can write to (audit #2).
+        for p in [r"C:\Windows\Tasks\x.dll", r"C:\Windows\Tracing\x.dll", r"c:\windows\system32\spool\drivers\color\x.dll",
+                  r"C:\Windows\System32\Tasks\x.dll", r"C:\Windows\SysWOW64\Tasks\x.dll",
+                  r"C:\Windows\Registration\CRMLog\x.dll", r"C:\Windows\System32\com\dmp\x.dll"] {
+            assert_eq!(c(p), PathClass::WindowsWritable, "{p}");
+        }
+        assert!(PathClass::WindowsWritable.user_writable() && !PathClass::WindowsWritable.established());
+        assert_eq!(c(r"C:\Windows\System32\spool\drivers\x64\3\x.dll"), PathClass::System);
+        assert_eq!(c(r"C:\Windows\TasksX\x.dll"), PathClass::System, "a whole folder name, not a prefix");
         assert_eq!(c(r"C:\Program Files\Google\Chrome\Application\chrome.exe"), PathClass::ProgramFiles);
         assert_eq!(c(r"C:\Program Files (x86)\Steam\steam.exe"), PathClass::ProgramFiles);
         assert_eq!(c(r"C:\Program Files\WindowsApps\Microsoft.X_1.0\app.exe"), PathClass::WindowsApps);
@@ -584,6 +630,7 @@ mod tests {
     fn class_properties_are_consistent() {
         for k in [PathClass::System, PathClass::ProgramFiles, PathClass::WindowsApps, PathClass::UserPrograms] {
             assert!(k.established() && !k.user_writable(), "{k:?}");
+            assert_eq!(k.replaceable(), k == PathClass::UserPrograms, "{k:?}: only a per-user install can be rewritten");
         }
         for k in [PathClass::Temp, PathClass::Downloads, PathClass::UserAppData, PathClass::RootFolder] {
             assert!(k.user_writable() && !k.established(), "{k:?}");

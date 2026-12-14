@@ -46,6 +46,8 @@ pub struct CaseFileFacts {
     pub sha256:    String,
     /// Mark-of-the-Web: where the file was downloaded from, if known.
     pub download:  String,
+    /// What the file says about itself (company / product) — not verified.
+    pub claims:    String,
 }
 
 /// Everything in one case file.
@@ -60,6 +62,8 @@ pub struct CaseFile {
     pub files:       Vec<CaseFileFacts>,
     /// Windows services running inside it.
     pub services:    String,
+    /// How it was started, with secret-looking values redacted.
+    pub command:     String,
     /// Parent programs, nearest first.
     pub lineage:     Vec<String>,
     pub connections: Vec<CaseConn>,
@@ -120,6 +124,7 @@ td{padding:4px 8px;border-bottom:1px solid #16140c;vertical-align:top}dt{color:v
     };
     row(&mut h, "Processes (PID)", &c.pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", "));
     row(&mut h, "Windows services inside", &c.services);
+    row(&mut h, "Command line (secrets redacted)", &c.command);
     row(&mut h, "Started by (nearest first)", &c.lineage.join(" \u{2190} "));
     if c.files.len() > 1 {
         h.push_str(&format!("<dt>Copies</dt><dd>This name runs from {} different files \u{2014} compare their signatures below.</dd>\n", c.files.len()));
@@ -133,6 +138,7 @@ td{padding:4px 8px;border-bottom:1px solid #16140c;vertical-align:top}dt{color:v
         row(&mut h, "File", &f.path);
         row(&mut h, "Processes (PID)", &f.pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", "));
         row(&mut h, "Signature", &f.signature);
+        row(&mut h, "Says it is (not verified)", &f.claims);
         row(&mut h, "Location", &f.location);
         row(&mut h, "SHA-256", &f.sha256);
         row(&mut h, "Downloaded", &f.download);

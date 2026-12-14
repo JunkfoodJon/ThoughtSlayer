@@ -46,7 +46,7 @@ unless they'd rather not be.
 Every release lists SHA-256 checksums in `SHA256SUMS.txt`. Check a download in PowerShell:
 
 ```powershell
-Get-FileHash .\ThoughtSlayer-0.1.0-setup.exe -Algorithm SHA256
+Get-FileHash .\ThoughtSlayer-0.2.0-setup.exe -Algorithm SHA256
 ```
 
 The result must match the line for that file. The releases are not code-signed yet, so

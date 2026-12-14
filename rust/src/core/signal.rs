@@ -57,11 +57,14 @@ pub enum SignalKind {
     PersistNet,        // a program set itself to start with Windows and reached the internet
     RemovableRun,      // a program running from a USB stick went online
     ArchiveStaging,    // a program packed an archive in a staging place, then uploaded (bus only)
+    GhostThread,       // a connection made by a thread that started outside every loaded program file
+    PasteTrap,         // a browser put a command on the clipboard that fetches and runs code
+    Muzzled,           // a Windows filter cuts security software off from the network
 }
 
 impl SignalKind {
     /// Every kind, in declaration order.
-    pub const ALL: [SignalKind; 37] = [
+    pub const ALL: [SignalKind; 40] = [
         SignalKind::IntelHit, SignalKind::AsnDrop, SignalKind::Masquerade, SignalKind::SpawnChain,
         SignalKind::HoneypotFlag, SignalKind::Beaconing, SignalKind::BaselineDeviation,
         SignalKind::BehaviorAnomaly, SignalKind::ScanDetected, SignalKind::LateralMovement,
@@ -74,6 +77,7 @@ impl SignalKind {
         SignalKind::BrowserDebug, SignalKind::SideloadEgress, SignalKind::RemoteControl,
         SignalKind::BrowserSecrets, SignalKind::ClipboardSwap, SignalKind::CaptureUpload,
         SignalKind::PersistNet, SignalKind::RemovableRun, SignalKind::ArchiveStaging,
+        SignalKind::GhostThread, SignalKind::PasteTrap, SignalKind::Muzzled,
     ];
 
     /// The MITRE ATT&CK technique id this signal maps to (best single match).
@@ -117,6 +121,9 @@ impl SignalKind {
             SignalKind::PersistNet        => "T1547.001", // Run keys (services T1543.003 / tasks T1053.005 in the detail)
             SignalKind::RemovableRun      => "T1091",     // Replication Through Removable Media
             SignalKind::ArchiveStaging    => "T1560.001", // Archive Collected Data: Archive via Utility
+            SignalKind::GhostThread       => "T1055",     // Process Injection
+            SignalKind::PasteTrap         => "T1204.004", // User Execution: Malicious Copy and Paste
+            SignalKind::Muzzled           => "T1562.004", // Impair Defenses: Disable or Modify System Firewall
         }
     }
 
@@ -160,6 +167,9 @@ impl SignalKind {
             SignalKind::PersistNet        => "PERSIST+NET",
             SignalKind::RemovableRun      => "USB-RUN",
             SignalKind::ArchiveStaging    => "STAGING",
+            SignalKind::GhostThread       => "GHOST-THREAD",
+            SignalKind::PasteTrap         => "PASTE-TRAP",
+            SignalKind::Muzzled           => "MUZZLED",
         }
     }
 }
@@ -274,7 +284,7 @@ mod tests {
             SignalKind::WebServiceAbuse, SignalKind::BrowserDebug, SignalKind::SideloadEgress,
             SignalKind::RemoteControl, SignalKind::BrowserSecrets, SignalKind::ClipboardSwap,
             SignalKind::CaptureUpload, SignalKind::PersistNet, SignalKind::RemovableRun,
-            SignalKind::ArchiveStaging,
+            SignalKind::ArchiveStaging, SignalKind::GhostThread, SignalKind::PasteTrap, SignalKind::Muzzled,
         ];
         assert_eq!(kinds.len(), SignalKind::ALL.len());
         for k in kinds {
@@ -323,4 +333,20 @@ mod tests {
         log.push(SecuritySignal::new(0.0, 1, "p", None, SignalKind::Tripwire, 90, "x"));
         assert_eq!(log.len(), 1);
     }
+}
+
+/// Detection kinds that need a sensor that can be off.
+const NEEDS_LOOKUPS: usize = 5; // DirectIpEgress, DgaBurst, CanaryName, DnsExfil, WebServiceAbuse (ETW DNS-Client)
+const NEEDS_BYTES: usize = 1;   // ExfilInversion (ETW Kernel-Network; Administrator only)
+const NEEDS_THREADS: usize = 1; // GhostThread (ETW Winsock-AFD)
+const NEEDS_FILES: usize = 1; // BrowserSecrets
+const NEEDS_KERNEL: usize = 1; // KernelBlock
+/// Every kind of detection ThoughtSlayer has (the variants of `SignalKind`).
+pub const DETECTOR_KINDS: usize = 38;
+
+/// How many detectors run with these sensors on (the empty-filter line).
+pub fn detectors_running(lookups: bool, bytes: bool, threads: bool, files: bool, kernel: bool) -> usize {
+    DETECTOR_KINDS - if lookups { 0 } else { NEEDS_LOOKUPS } - if bytes { 0 } else { NEEDS_BYTES }
+        - if threads { 0 } else { NEEDS_THREADS }
+        - if files { 0 } else { NEEDS_FILES } - if kernel { 0 } else { NEEDS_KERNEL }
 }

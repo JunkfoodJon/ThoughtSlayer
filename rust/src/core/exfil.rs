@@ -245,7 +245,7 @@ impl ExfilDetector {
     // ── Persistence ────────────────────────────────────────────────
 
     fn load(&mut self) {
-        let Ok(text) = fs::read_to_string(&self.path) else { return };
+        let Some(text) = crate::utils::fsx::read_store(&self.path) else { return };
         match serde_json::from_str::<ExfilFile>(&text) {
             Ok(f) => {
                 self.baselines = f.baselines.into_iter()
@@ -297,7 +297,7 @@ mod tests {
     }
 
     fn key(n: u16) -> ConnectionKey {
-        ConnectionKey { protocol: "TCP".into(), local_addr: "10.0.0.2".into(), local_port: 50000 + n,
+        ConnectionKey { protocol: "TCP".into(), owner: 0, local_addr: "10.0.0.2".into(), local_port: 50000 + n,
                         remote_addr: "203.0.113.9".into(), remote_port: 443 }
     }
 

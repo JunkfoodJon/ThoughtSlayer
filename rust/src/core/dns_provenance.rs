@@ -12,8 +12,15 @@
 //!   per-process coverage ratio learns that: a process is only judged once it
 //!   has ≥ `MIN_TRAINED` observations with < 10 % unexplained.
 //! - **Resolved before we were watching.** Processes that started before DNS
-//!   telemetry began may reuse answers we never saw; they never alert, and the
-//!   first `STARTUP_GRACE_SECS` of telemetry are not judged or counted at all.
+//!   telemetry began may reuse answers we never saw. Two things cover them
+//!   (BATCH4 P-2): Windows' own DNS cache is read once when telemetry starts
+//!   (`seed_cache`, cache only — nothing is sent), and every (pid, address)
+//!   seen before judging begins is remembered as what that program was
+//!   already talking to; such a pair is excused only when the address was
+//!   also in that cache (a hard-coded address was never looked up). After that, a program that predates us is judged
+//!   like any other; its never-resolves bar is higher (`MIN_NEVER_RESOLVES_EARLY`),
+//!   because a program's own DNS cache can outlive Windows'. The first
+//!   `STARTUP_GRACE_SECS` of telemetry are not judged or counted at all.
 //! - **ETW delivery lag.** The connection poller can see a socket before ETW
 //!   has delivered the lookup that preceded it, so candidates are assessed
 //!   `ASSESS_DELAY_SECS` after they were queued.
@@ -66,6 +73,10 @@ const ASSESS_DELAY_SECS: f64 = 5.0;
 const MAX_PENDING: usize = 5_000;
 /// Never-resolves path: at least this many unexplained connections…
 const MIN_NEVER_RESOLVES: u32 = 3;
+/// …or this many for a program already running when watching began.
+const MIN_NEVER_RESOLVES_EARLY: u32 = 5;
+/// (pid, address) pairs remembered from before judging began.
+const MAX_BEFORE_WATCH: usize = 4_096;
 /// …making up at least this share of everything the process dialled.
 const NEVER_RESOLVES_RATIO: f64 = 0.9;
 const LOUD_EVERY_SECS: f64 = 1800.0;
@@ -168,6 +179,19 @@ pub struct ProvenanceFinding {
     pub loud:     bool,
 }
 
+/// Every value in a DNS cache listing that is an address ("A (Host) Record
+/// . . . : 1.2.3.4" in any language), deduplicated, at most 20 000.
+pub fn parse_cache_listing(text: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    text.lines()
+        .filter_map(|l| l.rsplit(": ").next().map(str::trim))
+        .filter(|v| v.parse::<std::net::IpAddr>().is_ok())
+        .map(normalize_ip)
+        .filter(|ip| seen.insert(ip.clone()))
+        .take(20_000)
+        .collect()
+}
+
 pub struct DnsProvenance {
     path:            PathBuf,
     resolved:        HashMap<String, Resolution>,
@@ -180,6 +204,13 @@ pub struct DnsProvenance {
     last_dns:        f64,
     dirty:           bool,
     last_save:       f64,
+    /// What each running program was already talking to before judging began.
+    before_watch:    std::collections::HashSet<(u32, String)>,
+    /// Addresses read from Windows' DNS cache at start (None = not read).
+    seeded:          Option<usize>,
+    /// Those addresses, kept after their resolution expires: a pre-watch pair
+    /// is excused only for an address that was in the cache (BATCH4 audit #11).
+    seed_ips:        std::collections::HashSet<String>,
 }
 
 impl DnsProvenance {
@@ -196,9 +227,50 @@ impl DnsProvenance {
             last_dns:        0.0,
             dirty:           false,
             last_save:       0.0,
+            before_watch:    Default::default(),
+            seeded:          None,
+            seed_ips:        Default::default(),
         };
         d.load();
         d
+    }
+
+    /// Addresses Windows' DNS cache held when watching began: someone
+    /// resolved them, resolver unknown. Kept like any resolution.
+    pub fn seed_cache(&mut self, ips: &[String], now: f64) {
+        let mut n = 0;
+        for ip in ips {
+            let ip = normalize_ip(ip);
+            if ip.is_empty() || ip.parse::<std::net::IpAddr>().is_err() { continue; }
+            if self.seed_ips.len() < MAX_BEFORE_WATCH { self.seed_ips.insert(ip.clone()); }
+            // New entries only: a resolution we already saw keeps its resolvers.
+            self.resolved.entry(ip).or_insert_with(|| Resolution {
+                host: String::new(), last_ts: now, resolvers: Vec::new(), resolver_unknown: true,
+            });
+            n += 1;
+        }
+        self.seeded = Some(n);
+    }
+
+    /// Addresses read from Windows' DNS cache at start (None = not read).
+    pub fn seeded(&self) -> Option<usize> { self.seeded }
+
+    /// Read Windows' DNS cache on a one-shot worker (`ipconfig /displaydns`:
+    /// the cache as Windows lists it — nothing is looked up or sent). The
+    /// cache-only DnsQuery_W path returns only a fraction of what is cached
+    /// (measured 2026-10-30: 6 of 117 names), so Windows' own listing is used
+    /// and only values that parse as addresses are kept (any display language).
+    pub fn read_windows_cache() -> std::sync::mpsc::Receiver<Vec<String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new().name("dns-cache-seed".into()).spawn(move || {
+            let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            let out = crate::utils::proc::quiet_command(&format!(r"{}\System32\ipconfig.exe", sys))
+                .arg("/displaydns").output();
+            let ips = out.ok().filter(|o| o.status.success())
+                .map(|o| parse_cache_listing(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default();
+            let _ = tx.send(ips);
+        });
+        rx
     }
 
     /// Record one DNS-Client event. Every event (failures too) proves the
@@ -241,9 +313,10 @@ impl DnsProvenance {
         Provenance::ResolvedByOther { pid: p, name: n }
     }
 
-    /// Hostname last seen resolving to `ip` (for alert text / UI).
+    /// Hostname last seen resolving to `ip` (for alert text / UI). None when
+    /// no name is known — a cache-seeded address has none (BATCH4 audit #10).
     pub fn host_of(&self, ip: &str) -> Option<&str> {
-        self.resolved.get(&normalize_ip(ip)).map(|r| r.host.as_str())
+        self.resolved.get(&normalize_ip(ip)).map(|r| r.host.as_str()).filter(|h| !h.is_empty())
     }
 
     /// Queue an outbound TCP connection for assessment. Cheap filters run
@@ -254,6 +327,11 @@ impl DnsProvenance {
         if c.pid <= 4 || is_placeholder_name(&c.process) || EXEMPT_PORTS.contains(&c.port) { return; }
         let ip = normalize_ip(&c.ip);
         if ip.is_empty() || is_local_ip(&ip) || PUBLIC_RESOLVERS.contains(&ip.as_str()) { return; }
+        // Before judging begins: what this program is already talking to.
+        if self.telemetry_since.map_or(true, |s| c.queued - s < STARTUP_GRACE_SECS)
+            && self.before_watch.len() < MAX_BEFORE_WATCH {
+            self.before_watch.insert((c.pid, ip.clone()));
+        }
         if self.telemetry_since.is_none() { return; } // no DNS telemetry at all
         while self.pending.len() >= MAX_PENDING { self.pending.pop_front(); }
         self.pending.push_back(EgressCandidate { ip, ..c });
@@ -302,16 +380,36 @@ impl DnsProvenance {
         let since = self.telemetry_since.unwrap_or(now);
         let key = c.process.to_ascii_lowercase();
         let prov = self.explain(&c.ip, c.pid, &c.process);
-        let explained = prov != Provenance::Unexplained;
+        let mut explained = prov != Provenance::Unexplained;
+        // Started before we watched, and already talking to this address then:
+        // its lookup happened where we couldn't see it. Only a signed program
+        // that isn't a script host gets that benefit — an implant started at
+        // logon, before us, would otherwise have its hard-coded C2 excused for
+        // life (BATCH4 audit) — and only for an address Windows' DNS cache held
+        // at start: a hard-coded address was never looked up (audit #11).
+        let mut start = c.start;
+        if !explained && self.before_watch.contains(&(c.pid, c.ip.clone()))
+            && self.seed_ips.contains(&c.ip) {
+            start = start.or_else(|| start_of(c.pid));
+            if start.map_or(false, |t| t < since) && signed_of(&c.path) == Some(true)
+                && !crate::core::tracker::is_script_host(&c.process) {
+                explained = true;
+            }
+        }
 
         // Judge against the history *before* this observation, then count it.
         if self.coverage.len() >= MAX_PROCESSES && !self.coverage.contains_key(&key) {
             self.evict_coverage();
         }
+        // A repeat of an unexplained pair inside its repeat window is the same
+        // finding again: counting each one pushed the program's "unexplained"
+        // share past the bar, after which nothing it did was a deviation
+        // (a beacon taught itself as normal in four connections).
+        let repeat = !explained && self.pair_seen(&key, &c.ip, now);
         let cov = self.coverage.entry(key.clone()).or_default();
         let (before_total, before_ratio, reported) = (cov.total(), cov.ratio(), cov.reported);
         if explained { cov.explained = cov.explained.saturating_add(1); }
-        else { cov.unexplained = cov.unexplained.saturating_add(1); }
+        else if !repeat { cov.unexplained = cov.unexplained.saturating_add(1); }
         if cov.total() > COVERAGE_DECAY_AT {
             cov.explained /= 2;
             cov.unexplained /= 2;
@@ -320,17 +418,20 @@ impl DnsProvenance {
         self.dirty = true;
 
         match prov {
-            Provenance::Unexplained => {
+            Provenance::Unexplained if !explained => {
                 let deviation = before_total >= MIN_TRAINED && before_ratio < MAX_UNEXPLAINED_RATIO;
                 let never_resolves = !reported && now_unexplained >= MIN_NEVER_RESOLVES
                     && now_ratio >= NEVER_RESOLVES_RATIO;
                 if !deviation && !never_resolves { return None; }
                 if self.pair_seen(&key, &c.ip, now) { return None; }
-                // Only processes whose every lookup we could have seen.
-                match c.start.or_else(|| start_of(c.pid)) {
-                    Some(t) if t >= since => {}
-                    _ => return None,
-                }
+                // When it started: a program already running when we began
+                // watching is judged too, with what it was already talking to
+                // excused (above) and a higher bar for "never resolves".
+                let early = match start.or_else(|| start_of(c.pid)) {
+                    Some(t) => t < since,
+                    None => return None, // unknown age: never guessed
+                };
+                if early && !deviation && now_unexplained < MIN_NEVER_RESOLVES_EARLY { return None; }
                 let signed = signed_of(&c.path);
                 let (severity, why) = if deviation {
                     let pct = (1.0 - before_ratio) * 100.0;
@@ -339,13 +440,21 @@ impl DnsProvenance {
                         (RETENTION_SECS / 3600.0) as u32, c.process, pct.floor(), before_total,
                         if signed == Some(false) { ", and its binary is unsigned" } else { "" }))
                 } else {
-                    if signed != Some(false) { return None; } // unsigned only
+                    // Unsigned programs, and script hosts whatever signed them
+                    // (a signed PowerShell running someone's cradle).
+                    let script = crate::core::tracker::is_script_host(&c.process);
+                    if signed != Some(false) && !script { return None; }
                     if let Some(cov) = self.coverage.get_mut(&key) { cov.reported = true; }
-                    (60, format!("unsigned, and {} of its public connections went to addresses no DNS lookup returned (hard-coded destinations?)",
+                    (60, format!("{}, and {} of its public connections went to addresses no DNS lookup returned (hard-coded destinations?)",
+                        if script && signed != Some(false) { "a script host (it runs whatever it is handed)" } else { "unsigned" },
                         now_unexplained))
                 };
                 self.mark_pair(key.clone(), c.ip.clone(), now);
                 let loud = self.take_loud(&key, now);
+                let why = if !early { why } else {
+                    format!("{}; it was already running when ThoughtSlayer began watching DNS{}", why,
+                        if self.seeded.map_or(false, |n| n > 0) { ", and Windows' DNS cache from then was checked too" } else { "" })
+                };
                 Some(ProvenanceFinding {
                     kind: FindingKind::DirectIp, pid: c.pid, process: c.process.clone(), ip: c.ip.clone(),
                     severity,
@@ -420,6 +529,14 @@ impl DnsProvenance {
     /// True once DNS telemetry has been flowing long enough to judge.
     pub fn is_active(&self, now: f64) -> bool { self.healthy(now) }
 
+    /// Seconds until judging starts, while telemetry is flowing but still in
+    /// its start-up grace (None when not flowing, or already judging).
+    pub fn warming_left(&self, now: f64) -> Option<f64> {
+        let since = self.telemetry_since?;
+        let left = STARTUP_GRACE_SECS - (now - since);
+        (left > 0.0).then_some(left)
+    }
+
     /// A connection first seen at `t` can be judged by "nobody resolved it":
     /// telemetry was flowing and past its start-up grace by then (lookups
     /// made before ThoughtSlayer started watching are unknowable).
@@ -430,7 +547,7 @@ impl DnsProvenance {
     // ── Persistence ────────────────────────────────────────────────
 
     fn load(&mut self) {
-        let Ok(text) = fs::read_to_string(&self.path) else { return };
+        let Some(text) = crate::utils::fsx::read_store(&self.path) else { return };
         let file: ProvenanceFile = match serde_json::from_str(&text) {
             Ok(f) => f,
             Err(_) => { let _ = crate::utils::fsx::quarantine(&self.path); return; }
@@ -624,20 +741,116 @@ mod tests {
     }
 
     #[test]
-    fn grace_preexisting_and_unknown_start_never_alert() {
+    fn a_program_running_before_we_watched_is_judged_on_what_it_does_since() {
+        let mut d = prov("early");
+        d.seed_cache(&["93.184.216.34".into(), "not an ip".into()], T0);
+        assert_eq!(d.seeded(), Some(1));
+        // During the grace: what old.exe (started before T0) is already talking to.
+        d.queue(cand("45.1.1.1", 81, "old.exe", T0 + 10.0));
+        assert!(d.drain_due(T0 + 20.0, |_| Some(T0 - 100.0), |_| Some(false)).is_empty());
+        let started = |_| Some(T0 - 100.0);
+        let mut t = LIVE;
+        let feed = |d: &mut DnsProvenance, ip: &str, t: f64| {
+            d.observe_dns("hb.example", &[], 1000, "x.exe", t);
+            d.queue(cand(ip, 81, "old.exe", t));
+            d.drain_due(t + ASSESS_DELAY_SECS, started, |_| Some(false))
+        };
+        // An unsigned program's old peer is NOT excused (an implant started at
+        // logon would get its C2 excused for life): it counts as unexplained.
+        assert!(feed(&mut d, "45.1.1.1", t).is_empty(), "below the bar");
+        assert_eq!(d.coverage["old.exe"].unexplained, 1);
+        t += 1.0;
+        // A signed program's old peer that Windows' cache never held is NOT
+        // excused either: nobody looked it up (audit #11).
+        d.queue(cand("45.1.1.9", 82, "agent.exe", T0 + 11.0));
+        d.observe_dns("hb.example", &[], 1000, "x.exe", t);
+        d.queue(cand("45.1.1.9", 82, "agent.exe", t));
+        assert!(d.drain_due(t + ASSESS_DELAY_SECS, started, |_| Some(true)).is_empty());
+        assert_eq!(d.coverage["agent.exe"].unexplained, 1, "not in the cache seed");
+        // New hard-coded addresses: quiet below the higher bar, then one finding.
+        let mut found = Vec::new();
+        for i in 0..MIN_NEVER_RESOLVES_EARLY + 20 {
+            let f = feed(&mut d, &format!("45.2.0.{}", i + 1), t);
+            // One unexplained already (the old peer): the bar is reached at i + 2.
+            if i + 2 < MIN_NEVER_RESOLVES_EARLY { assert!(f.is_empty(), "#{i}: below the bar for early programs"); }
+            found.extend(f);
+            t += 1.0;
+        }
+        assert_eq!(found.len(), 1, "once per program: {found:?}");
+        assert!(found[0].detail.contains("already running when ThoughtSlayer began watching DNS")
+            && found[0].detail.contains("DNS cache"), "{}", found[0].detail);
+
+        // A trained program from before we watched, that suddenly dials by address.
+        let mut d = prov("early_trained");
+        d.seed_cache(&["93.184.216.34".into()], T0);
+        let mut t = LIVE;
+        for _ in 0..MIN_TRAINED {
+            d.observe_dns("hb.example", &[], 1000, "x.exe", t);
+            d.queue(cand("93.184.216.34", 90, "agent.exe", t));
+            assert!(d.drain_due(t + ASSESS_DELAY_SECS, started, |_| Some(true)).is_empty(), "the cache explains it");
+            t += 1.0;
+        }
+        d.observe_dns("hb.example", &[], 1000, "x.exe", t);
+        d.queue(cand("45.3.3.3", 90, "agent.exe", t));
+        let f = d.drain_due(t + ASSESS_DELAY_SECS, started, |_| Some(true));
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].severity, 55);
+    }
+
+    #[test]
+    fn a_pre_watch_peer_is_excused_only_if_windows_cache_held_it() {
+        let mut d = prov("prewatch_seed");
+        d.seed_cache(&["93.184.216.34".into()], T0);
+        let started = |_| Some(T0 - 100.0);
+        // Both peers were in use before judging began, by a signed program.
+        d.queue(cand("93.184.216.34", 82, "agent.exe", T0 + 11.0));
+        d.queue(cand("45.1.1.9", 82, "agent.exe", T0 + 11.0));
+        assert!(d.drain_due(T0 + 20.0, started, |_| Some(true)).is_empty());
+        // The seed's resolution expires (retention); the pre-watch pair remains.
+        let t = T0 + RETENTION_SECS + 10.0;
+        d.prune(t);
+        assert_eq!(d.explain("93.184.216.34", 82, "agent.exe"), Provenance::Unexplained);
+        for ip in ["93.184.216.34", "45.1.1.9"] {
+            d.observe_dns("hb.example", &[], 1000, "x.exe", t);
+            d.queue(cand(ip, 82, "agent.exe", t));
+            assert!(d.drain_due(t + ASSESS_DELAY_SECS, started, |_| Some(true)).is_empty());
+        }
+        let c = &d.coverage["agent.exe"];
+        assert_eq!((c.explained, c.unexplained), (1, 1), "only the cached address is excused");
+    }
+
+    #[test]
+    fn a_cache_seeded_address_has_no_host_name() {
+        let mut d = prov("seed_host");
+        d.seed_cache(&["93.184.216.34".into()], T0);
+        assert_eq!(d.host_of("93.184.216.34"), None, "no name known, not \"\"");
+        d.observe_dns("example.com", &["93.184.216.34".into()], 10, "a.exe", T0 + 1.0);
+        assert_eq!(d.host_of("93.184.216.34"), Some("example.com"));
+    }
+
+    #[test]
+    fn cache_listing_keeps_only_addresses() {
+        let text = "Windows IP Configuration\r\n\r\n    updates.example.com\r\n    ----\r\n    Record Name . . . . . : updates.example.com\r\n    Record Type . . . . . : 1\r\n    Time To Live  . . . . : 1370\r\n    A (Host) Record . . . : 203.0.113.9\r\n    AAAA Record . . . . . : 2606:4700::6810:84e5\r\n    Enregistrement A (hôte) : 203.0.113.9\r\n    CNAME Record  . . . . : edge.example.net\r\n";
+        assert_eq!(parse_cache_listing(text), vec!["203.0.113.9".to_string(), "2606:4700::6810:84e5".to_string()]);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_windows_cache_prints() {
+        let ips = DnsProvenance::read_windows_cache().recv().unwrap();
+        println!("{} addresses in Windows' DNS cache", ips.len());
+        assert!(!ips.is_empty());
+    }
+
+    #[test]
+    fn grace_and_unknown_start_never_alert() {
         let mut d = prov("grace");
         d.observe_dns("x.example", &[], 1, "a.exe", T0);
         // Inside the startup grace: not counted, not judged.
         d.queue(cand("8.8.1.1", 80, "drop.exe", T0 + 10.0));
         assert!(d.drain_due(T0 + 20.0, |_| Some(T0 + 1.0), |_| Some(false)).is_empty());
         assert_eq!(d.stats().1, 0, "grace connections are not counted");
-        // A process that started before telemetry began never alerts.
-        for i in 0..5u32 {
-            d.observe_dns("x.example", &[], 1, "a.exe", LIVE + i as f64);
-            d.queue(cand("8.8.1.1", 81, "old.exe", LIVE + i as f64));
-        }
-        assert!(d.drain_due(LIVE + 30.0, |_| Some(T0 - 100.0), |_| Some(false)).is_empty());
-        // Unknown start time (process gone / access denied): no alert either.
+        // Unknown start time (process gone / access denied): no alert.
         for i in 0..5u32 {
             d.observe_dns("x.example", &[], 1, "a.exe", LIVE + 40.0 + i as f64);
             d.queue(cand("8.8.1.2", 82, "gone.exe", LIVE + 40.0 + i as f64));

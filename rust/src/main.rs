@@ -111,9 +111,74 @@ fn install_crash_logger() {
     }));
 }
 
+/// `--remove-blocks`: ask, then lift every block and closed port
+/// ThoughtSlayer made. 0 = done or kept by choice, 1 = something is left.
+/// Its filtering-platform blocks don't appear in Windows Firewall's window,
+/// so without this an uninstall would leave them in force, out of reach.
+#[cfg(windows)]
+fn remove_blocks() -> i32 {
+    use thoughtslayer::core::{firewall::FirewallManager, wfp};
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
+    }
+    const MB_YESNO: u32 = 0x4;
+    const MB_ICONQUESTION: u32 = 0x20;
+    const MB_ICONWARNING: u32 = 0x30;
+    const MB_DEFBUTTON2: u32 = 0x100;
+    const MB_SETFOREGROUND: u32 = 0x10000;
+    const IDYES: i32 = 6;
+    let say = |text: &str, kind: u32| {
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (t, c) = (wide(text), wide("ThoughtSlayer"));
+        unsafe { MessageBoxW(0, t.as_ptr(), c.as_ptr(), kind | MB_SETFOREGROUND) }
+    };
+
+    let fw = FirewallManager::new();
+    let count = fw.rule_count();
+    if count != Some(0) {
+        let how_many = count.map_or("the".to_string(), |n| format!("the {n}"));
+        let ask = format!(
+            "Also remove {how_many} firewall blocks and closed ports ThoughtSlayer made?\n\n\
+             Yes lifts them.\n\
+             No keeps them in force. Its blocks on addresses and programs are not shown in Windows Firewall's window: \
+             install ThoughtSlayer again to see and lift them.");
+        if say(&ask, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES { return 0; }
+        let (ok, msg) = fw.clear_all_rules();
+        if !ok {
+            say(&format!("Not everything was removed: {msg}."), MB_ICONWARNING);
+            return 1;
+        }
+    }
+    // Nothing left that refers to them.
+    let _ = wfp::remove_foundation();
+    0
+}
+#[cfg(not(windows))]
+fn remove_blocks() -> i32 { 1 }
+
 fn main() -> eframe::Result {
     env_logger::init();
     install_crash_logger();
+
+    // The uninstaller's question about the blocks (installer/thoughtslayer.nsi).
+    // It always asks, so starting the exe this way can't lift them unseen.
+    if std::env::args().any(|a| a == "--remove-blocks") {
+        std::process::exit(remove_blocks());
+    }
+
+    // One copy at a time (utils::instance). A second launch brings the
+    // running copy forward and ends here; a copy started by "Restart as
+    // Administrator" waits for the old one to finish quitting instead.
+    {
+        use thoughtslayer::utils::instance;
+        let restarting = std::env::args().any(|a| a == "--restart");
+        if instance::claim(if restarting { 15.0 } else { 0.0 }) == instance::Start::AlreadyRunning {
+            let reached = instance::ask_running_copy_to_show();
+            log::info!("another copy is running; asked it to come forward (reached: {reached})");
+            return Ok(());
+        }
+    }
 
     let default_w = 1400.0_f32;
     let default_h = 820.0_f32;

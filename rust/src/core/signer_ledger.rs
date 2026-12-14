@@ -64,6 +64,14 @@ pub enum LedgerVerdict {
     Unchanged,
     /// Different bytes from the same publisher (or newly signed) — an update.
     Updated,
+    /// An update whose publisher name changed to a related one ("Google LLC"
+    /// to "Google Update Tools Ltd": one name's words begin the other's).
+    /// Real publishers do rename like this, so it is not a swap, but it is
+    /// not nothing either: recorded and said once, never alarmed.
+    Renamed {
+        old_signer: String,
+        new_signer: String,
+    },
     /// Different bytes that lost the old signature or changed publisher.
     Swapped {
         old_signer:   String,
@@ -134,6 +142,8 @@ impl SignerLedger {
         }
 
         let verdict = judge_change(e.signed, &e.signer, signed, &signer, protected);
+        let renamed = verdict.is_none() && e.signed && signed
+            && publisher_relation(&e.signer, &signer) == Relation::Related;
         let (first_seen, changes) = (e.first_seen, e.changes.saturating_add(1));
         let old = std::mem::replace(e, LedgerEntry {
             sha256: sha256.to_ascii_lowercase(), signed, signer: signer.clone(),
@@ -144,6 +154,7 @@ impl SignerLedger {
                 old_signer: old.signer, new_signer: signer, now_unsigned: !signed,
                 severity, old_sha256: old.sha256, new_sha256: sha256.to_ascii_lowercase(),
             },
+            None if renamed => LedgerVerdict::Renamed { old_signer: old.signer, new_signer: signer },
             None => LedgerVerdict::Updated,
         }
     }
@@ -171,7 +182,7 @@ impl SignerLedger {
     // ── Persistence ────────────────────────────────────────────────
 
     fn load(&mut self) {
-        let Ok(text) = fs::read_to_string(&self.path) else { return };
+        let Some(text) = crate::utils::fsx::read_store(&self.path) else { return };
         match serde_json::from_str::<LedgerFile>(&text) {
             Ok(f) => {
                 self.enabled = f.enabled;
@@ -228,13 +239,31 @@ fn publisher_tokens(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// How two publisher names relate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relation {
+    /// The same name once legal suffixes are dropped ("Google Inc" / "Google LLC").
+    Same,
+    /// One name's words begin the other's ("Microsoft" / "Microsoft Windows",
+    /// "Adobe" / "Adobe Systems"). Usually the same company; not proof of it.
+    Related,
+    Different,
+}
+
+pub fn publisher_relation(a: &str, b: &str) -> Relation {
+    let (ta, tb) = (publisher_tokens(a), publisher_tokens(b));
+    if ta.is_empty() || tb.is_empty() {
+        return if ta == tb && a.trim().eq_ignore_ascii_case(b.trim()) { Relation::Same } else { Relation::Different };
+    }
+    if ta == tb { return Relation::Same; }
+    let (short, long) = if ta.len() <= tb.len() { (&ta, &tb) } else { (&tb, &ta) };
+    if long.starts_with(short) { Relation::Related } else { Relation::Different }
+}
+
 /// Same publisher if the names match after dropping legal suffixes, or one
 /// name's words start the other's ("microsoft" / "microsoft windows").
 pub fn same_publisher(a: &str, b: &str) -> bool {
-    let (ta, tb) = (publisher_tokens(a), publisher_tokens(b));
-    if ta.is_empty() || tb.is_empty() { return ta == tb && a.trim().eq_ignore_ascii_case(b.trim()); }
-    let (short, long) = if ta.len() <= tb.len() { (&ta, &tb) } else { (&tb, &ta) };
-    long.starts_with(short)
+    publisher_relation(a, b) != Relation::Different
 }
 
 /// Lower-case `Program Files`, `Program Files (x86)` and Windows roots, each
@@ -317,6 +346,24 @@ mod tests {
         assert_eq!(l.observe(SYS, "ff", false, "", 2.0), LedgerVerdict::Unchanged);
         // ...must not turn a later genuine unsigned swap into a mere 60.
         assert!(matches!(l.observe(SYS, "fe", false, "", 3.0), LedgerVerdict::Swapped { severity: 85, .. }));
+    }
+
+    #[test]
+    fn a_related_publisher_name_is_an_update_that_gets_said() {
+        assert_eq!(publisher_relation("Google Inc", "Google LLC"), Relation::Same);
+        assert_eq!(publisher_relation("Google LLC", "Google Update Tools Ltd"), Relation::Related);
+        assert_eq!(publisher_relation("Adobe Inc.", "Adobe Systems Incorporated"), Relation::Related);
+        assert_eq!(publisher_relation("Google LLC", "Goggle LLC"), Relation::Different);
+        let mut l = ledger("renamed");
+        const P: &str = r"C:\Program Files\App\app.exe";
+        assert_eq!(l.observe(P, "aa", true, "Google LLC", 1.0), LedgerVerdict::New);
+        // The same name in another legal form: an ordinary update, silent.
+        assert_eq!(l.observe(P, "bb", true, "Google Inc", 2.0), LedgerVerdict::Updated);
+        // A longer name that starts the same: an update, but recorded.
+        assert_eq!(l.observe(P, "cc", true, "Google Update Tools Ltd", 3.0),
+            LedgerVerdict::Renamed { old_signer: "Google Inc".into(), new_signer: "Google Update Tools Ltd".into() });
+        // An unrelated name is still a swap.
+        assert!(matches!(l.observe(P, "dd", true, "Fabrikam Inc", 4.0), LedgerVerdict::Swapped { severity: 80, .. }));
     }
 
     #[test]

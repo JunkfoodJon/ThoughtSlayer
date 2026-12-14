@@ -7,7 +7,7 @@
 //! malware control lives), the other is someone's home. This module turns
 //! the GeoLite ASN field into a type:
 //!
-//! `CDN` · `CLOUD` (the big platforms' own data centres) · `VPS` (rented
+//! `CDN` · `CLOUD` (the big platforms' own data centres) · `HOSTING` (rented
 //! servers / hosting) · `HOME` (consumer internet) · `MOBILE` · `EDU` · `VPN`.
 //!
 //! First a small table of well-known AS numbers, then the owner's name. It is
@@ -32,7 +32,7 @@ impl Infra {
         match self {
             Infra::Cdn       => "CDN",
             Infra::Cloud     => "CLOUD",
-            Infra::Hosting   => "VPS",
+            Infra::Hosting   => "HOSTING",
             Infra::Home      => "HOME",
             Infra::Mobile    => "MOBILE",
             Infra::Education => "EDU",
@@ -133,7 +133,7 @@ pub fn many_places(ip: &str, asn_field: &str) -> bool {
 pub fn asn_org(asn_field: &str) -> &str {
     let t = asn_field.trim();
     match t.split_once(' ') {
-        Some((a, rest)) if a.len() > 2 && a[..2].eq_ignore_ascii_case("as") && a[2..].bytes().all(|b| b.is_ascii_digit()) => rest.trim(),
+        Some((a, rest)) if a.len() > 2 && a.is_char_boundary(2) && a[..2].eq_ignore_ascii_case("as") && a[2..].bytes().all(|b| b.is_ascii_digit()) => rest.trim(),
         _ => t,
     }
 }
@@ -149,12 +149,37 @@ fn brand(publisher: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The publisher's own domains, for the brands that also rent out space on
+/// their network. Only names customers can't get a host under: no
+/// `cloudapp.azure.com`, `windows.net`, `amazonaws.com`, `googleusercontent.com`,
+/// `appspot.com` or `workers.dev`. Any other brand: `<brand>.com` only.
+fn own_domains(brand: &str) -> &'static [&'static str] {
+    match brand {
+        "microsoft" => &["microsoft.com", "windows.com", "windowsupdate.com", "live.com", "office.com", "office.net",
+                         "microsoftonline.com", "msedge.net", "msn.com", "bing.com", "skype.com", "xboxlive.com",
+                         "msftconnecttest.com"],
+        "google"    => &["google.com", "googleapis.com", "gstatic.com", "gvt1.com", "gvt2.com", "youtube.com", "googlevideo.com"],
+        "amazon"    => &["amazon.com", "a2z.com", "media-amazon.com"],
+        "apple"     => &["apple.com", "icloud.com", "mzstatic.com"],
+        "facebook" | "meta" => &["facebook.com", "fbcdn.net", "instagram.com", "whatsapp.net"],
+        "cloudflare" => &["cloudflare.com", "cloudflareclient.com", "cloudflare-dns.com"],
+        _ => &[],
+    }
+}
+
+/// `host` is `domain` itself or a name under it (never a substring of a label).
+fn under_domain(host: &str, domain: &str) -> bool {
+    host == domain || host.strip_suffix(domain).map_or(false, |rest| rest.ends_with('.'))
+}
+
 /// Publisher ↔ destination affinity (C4): is a program signed by `signer`
 /// talking to its publisher's *own* network? Names must match
 /// (`same_publisher`). On networks anyone can rent space in — the big clouds,
 /// hosting, CDNs — the name alone proves nothing (a Microsoft-signed tool can
 /// reach an attacker's Azure VM), so the program must also have looked up a
-/// host in the publisher's own domain. Returns the network owner's name.
+/// host under one of the publisher's own domains (`own_domains`; a label
+/// that merely contains the brand, `microsoft-update.<region>.cloudapp.azure.com`,
+/// is not one — BATCH4 audit #12). Returns the network owner's name.
 pub fn publisher_affinity(signer: &str, asn_field: &str, resolved_host: Option<&str>) -> Option<String> {
     let signer = signer.trim();
     let org = asn_org(asn_field);
@@ -163,8 +188,11 @@ pub fn publisher_affinity(signer: &str, asn_field: &str, resolved_host: Option<&
     let rentable = matches!(classify(asn_field), Some(Infra::Cloud | Infra::Hosting | Infra::Cdn));
     if rentable {
         let b = brand(signer)?;
-        let host = resolved_host?.to_ascii_lowercase();
-        if !host.split('.').any(|label| label.contains(&b)) { return None; }
+        let host = resolved_host?.trim().trim_end_matches('.').to_ascii_lowercase();
+        let fallback = format!("{}.com", b);
+        let own = own_domains(&b);
+        let mine = if own.is_empty() { under_domain(&host, &fallback) } else { own.iter().any(|d| under_domain(&host, d)) };
+        if !mine { return None; }
     }
     Some(org.to_string())
 }
@@ -233,6 +261,14 @@ mod tests {
         assert!(publisher_affinity("Microsoft Corporation (Store package)", "AS8075 Microsoft Corporation",
             Some("settings-win.data.microsoft.com")).is_some());
         assert!(publisher_affinity("Google LLC", "AS15169 Google LLC", Some("www.google.com")).is_some());
+        // A label that only contains the brand is not the brand's domain (audit #12).
+        for host in ["microsoft-update.westus.cloudapp.azure.com", "microsoft.com.evil.net", "notmicrosoft.com",
+                     "x.blob.core.windows.net"] {
+            assert!(publisher_affinity("Microsoft Windows", "AS8075 Microsoft Corporation", Some(host)).is_none(), "{host}");
+        }
+        assert!(publisher_affinity("Microsoft Windows", "AS8075 Microsoft Corporation", Some("microsoft.com.")).is_some());
+        assert!(publisher_affinity("Oracle America, Inc.", "AS31898 Oracle Corporation", Some("updates.oracle.com")).is_some());
+        assert!(publisher_affinity("Oracle America, Inc.", "AS31898 Oracle Corporation", Some("oracle-cdn.oraclecloud.com")).is_none());
         // Different companies, or nothing to compare.
         assert!(publisher_affinity("Google LLC", "AS399358 Anthropic, PBC", None).is_none());
         assert!(publisher_affinity("", "AS399358 Anthropic, PBC", None).is_none());

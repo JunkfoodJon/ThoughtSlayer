@@ -16,6 +16,7 @@
 //! remembered in `data/last_check.json` so "since your last check" means
 //! something.
 
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -50,7 +51,10 @@ pub struct CheckInputs {
     pub last: Option<LastCheck>,
     // Coverage — the dashboard's sensor chips.
     pub elevated:    bool,
+    /// ETW name lookups (DNS-Client) are arriving.
     pub etw:         bool,
+    /// ETW bytes per connection (Kernel-Network, Administrator) are arriving.
+    pub etw_bytes:   bool,
     pub file_watch:  bool,
     pub intel_lists: usize,
     /// The oldest threat list is over a month old.
@@ -167,7 +171,9 @@ pub fn when(ts: f64, now: f64) -> String {
 }
 
 /// The partial-view rule the dashboard uses for PARTIAL VIEW.
-pub fn partial_view(i: &CheckInputs) -> bool { !i.elevated || !i.etw || i.intel_lists == 0 }
+pub fn partial_view(i: &CheckInputs) -> bool {
+    !i.elevated || !i.etw || !i.etw_bytes || i.intel_lists == 0 || !i.file_watch
+}
 
 pub fn safety_check(i: &CheckInputs) -> Report {
     let since = i.last.as_ref().map(|l| l.at);
@@ -201,6 +207,7 @@ pub fn safety_check(i: &CheckInputs) -> Report {
     let mut off: Vec<String> = Vec::new();
     if !i.elevated { off.push("not running as Administrator (blocking, cutting connections and the browser-password watch are off)".into()); }
     if !i.etw { off.push("no event tracing (which program looked up what, and bytes per program, are unseen)".into()); }
+    else if !i.etw_bytes { off.push("bytes per program are unseen (Windows shares them only with Administrator)".into()); }
     if i.elevated && !i.file_watch { off.push("the browser-password watch couldn't start".into()); }
     if i.intel_lists == 0 { off.push("no threat lists are loaded".into()); }
     let view = if off.is_empty() {
@@ -320,7 +327,8 @@ pub struct LastCheckStore {
 impl LastCheckStore {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join("last_check.json");
-        let last = match fs::read_to_string(&path) {
+        // `read_store`: missing = fresh start; there but unreadable = moved aside.
+        let last = match crate::utils::fsx::read_store(&path).ok_or(()) {
             Ok(t) => match serde_json::from_str::<LastCheck>(&t) {
                 Ok(l) => Some(l),
                 Err(_) => { crate::utils::fsx::quarantine(&path); None }
@@ -345,7 +353,7 @@ mod tests {
     use super::*;
 
     fn full() -> CheckInputs {
-        CheckInputs { now: 1_000_000.0, elevated: true, etw: true, file_watch: true, intel_lists: 500_000, ..Default::default() }
+        CheckInputs { now: 1_000_000.0, elevated: true, etw: true, etw_bytes: true, file_watch: true, intel_lists: 500_000, ..Default::default() }
     }
 
     fn door(key: &str, remote: bool) -> Door { Door { key: key.into(), label: key.to_lowercase(), remote_access: remote, decoy: false } }

@@ -91,7 +91,9 @@ pub fn glossary_text(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Colo
     let matches: Vec<(usize, usize, &'static str)> = matches.into_iter().filter(|m| Some(m.2) != except).collect();
     let font = egui::FontId::monospace(size);
     if matches.is_empty() {
-        ui.label(egui::RichText::new(text).font(font).color(color));
+        // Wraps like the marked text below (a plain label in a horizontal
+        // row doesn't, and a long line pushed the page's right column off).
+        ui.add(egui::Label::new(egui::RichText::new(text).font(font).color(color)).wrap());
         return None;
     }
     let mut job = egui::text::LayoutJob::default();
@@ -125,9 +127,9 @@ pub fn glossary_text(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Colo
         if let Some(e) = field_guide::get(id) {
             let hit = hit.on_hover_ui(|ui| {
                 ui.set_max_width(380.0);
-                ui.label(egui::RichText::new(format!("{} \u{2014} {}", e.term, e.name)).monospace().size(theme::FS_SM).color(theme::COLOR_GOLD_BRIGHT));
-                ui.label(egui::RichText::new(e.plain).monospace().size(theme::FS_XS + 0.5).color(theme::COLOR_TEXT));
-                ui.label(egui::RichText::new("click: open in the Field Guide").monospace().size(theme::FS_XS).color(theme::COLOR_TEXT_DIM));
+                ui.label(egui::RichText::new(format!("{} \u{2014} {}", e.term, e.name)).font(theme::strong(theme::FS_SM)).color(theme::COLOR_GOLD_BRIGHT));
+                ui.label(egui::RichText::new(e.plain).font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT));
+                ui.label(egui::RichText::new("Click to open it in the Field Guide").font(theme::mono(theme::FS_XS)).color(theme::COLOR_TEXT_DIM));
             });
             if hit.clicked() { clicked = Some(id); }
         }
@@ -137,8 +139,8 @@ pub fn glossary_text(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Colo
 
 fn short_label(c: Category) -> &'static str {
     match c {
-        Category::Verdict => "VERDICTS", Category::Detection => "DETECTIONS", Category::Program => "PROGRAMS", Category::Defense => "DEFENSES",
-        Category::Network => "NETWORK", Category::State => "STATES", Category::System => "TERMS",
+        Category::Verdict => "Verdicts", Category::Detection => "Detections", Category::Program => "Programs", Category::Defense => "Defenses",
+        Category::Network => "Network", Category::State => "States", Category::System => "Terms",
     }
 }
 
@@ -167,62 +169,50 @@ impl FieldGuideView {
         // ── Top bar ──────────────────────────────────────────────
         ui.horizontal(|ui| {
             if let Some(label) = back {
-                if ui.add(egui::Button::new(egui::RichText::new(format!("\u{2190} BACK TO {}", label))
-                        .monospace().size(theme::FS_SM).color(theme::COLOR_GOLD_BRIGHT))
-                    .fill(theme::COLOR_HEADER))
+                if theme::button(ui, theme::Btn::Secondary, &format!("\u{2190} Back to {}", label.to_lowercase()), true, true)
                     .on_hover_text("Return to where you were (F1)").clicked() {
                     out.push(GuideOutput::Back);
                 }
-                ui.add_space(6.0);
+                ui.add_space(10.0);
             }
-            ui.label(egui::RichText::new("FIELD GUIDE").monospace().size(theme::FS_LG).color(theme::P_PHOSPHOR).strong());
+            ui.label(egui::RichText::new("FIELD GUIDE").font(theme::display(theme::FS_HERO)).color(theme::COLOR_GOLD_BRIGHT));
             ui.label(egui::RichText::new("what everything on screen means, in plain words")
-                .monospace().size(theme::FS_SM).color(theme::COLOR_TEXT_DIM));
+                .font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_DIM));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new(egui::RichText::new("EXPORT PRINTABLE GUIDE").monospace().size(theme::FS_XS)
-                        .color(theme::COLOR_GOLD_BRIGHT))
-                    .fill(theme::COLOR_HEADER))
+                if theme::button(ui, theme::Btn::Secondary, "Export printable guide", true, true)
                     .on_hover_text("Save the whole guide as one HTML page in the data folder \u{2014} read it offline, print it, or hand it to an inspector")
                     .clicked() {
                     out.push(GuideOutput::Export);
                 }
                 if let Some((note, ok)) = &self.export_note {
-                    ui.label(egui::RichText::new(note).monospace().size(theme::FS_XS)
+                    ui.label(egui::RichText::new(note).font(theme::mono(theme::FS_XS))
                         .color(if *ok { theme::COLOR_FRIEND } else { theme::SEV_HIGH }));
                 }
             });
         });
-        ui.separator();
+        let (sep, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 9.0), egui::Sense::hover());
+        ui.painter().hline(sep.x_range(), sep.center().y, egui::Stroke::new(1.0_f32, theme::COLOR_HAIR));
 
         let avail = ui.available_size();
-        let list_w = (avail.x * 0.30).clamp(240.0, 340.0);
+        let list_w = (avail.x * 0.30).clamp(260.0, 380.0);
         let mut pick: Option<&'static str> = None;
 
         ui.horizontal_top(|ui| {
             // ── Left: search, categories, terms ───────────────────
             ui.allocate_ui_with_layout(egui::vec2(list_w, avail.y), egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_width(list_w);
-                ui.add(egui::TextEdit::singleline(&mut self.search)
-                    .id(egui::Id::new("guide_search"))
-                    .hint_text("search any word on screen\u{2026}")
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width(list_w));
+                theme::search_field(ui, "guide_search", &mut self.search, "search any word on screen\u{2026}", list_w, None);
+                ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
-                    let chip = |ui: &mut egui::Ui, on: bool, label: &str| {
-                        ui.add(egui::Button::new(egui::RichText::new(label).monospace().size(theme::FS_XS)
-                                .color(if on { egui::Color32::from_rgb(12, 12, 8) } else { theme::COLOR_TEXT }))
-                            .fill(if on { theme::P_PHOSPHOR } else { theme::COLOR_HEADER })
-                            .small()).clicked()
-                    };
-                    if chip(ui, self.filter.is_none(), "ALL") { self.filter = None; }
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    if theme::chip(ui, self.filter.is_none(), "All", None, None).clicked() { self.filter = None; }
                     for c in Category::ALL {
-                        if chip(ui, self.filter == Some(c), short_label(c)) {
+                        if theme::chip(ui, self.filter == Some(c), short_label(c), None, None).on_hover_text(c.blurb()).clicked() {
                             self.filter = if self.filter == Some(c) { None } else { Some(c) };
                         }
                     }
                 });
-                ui.add_space(2.0);
+                ui.add_space(6.0);
                 enum Row { Header(Category), Term(&'static GuideEntry) }
                 let searching = !self.search.trim().is_empty();
                 let rows: Vec<Row> = if searching {
@@ -243,34 +233,35 @@ impl FieldGuideView {
                     .show(ui, |ui| {
                         if searching && rows.is_empty() {
                             ui.label(egui::RichText::new("No match \u{2014} try a shorter word.")
-                                .monospace().size(theme::FS_XS).color(theme::COLOR_TEXT_DIM));
+                                .font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_DIM));
                         }
                         for row in &rows {
                             let e = match row {
                                 Row::Header(c) => {
-                                    ui.add_space(4.0);
-                                    ui.label(egui::RichText::new(c.label().to_uppercase()).monospace()
-                                        .size(theme::FS_XS).color(theme::COLOR_GOLD))
-                                        .on_hover_text(c.blurb());
+                                    ui.add_space(10.0);
+                                    theme::panel_head(ui, c.label(), Some(theme::P_PHOSPHOR));
+                                    ui.add_space(2.0);
                                     continue;
                                 }
                                 Row::Term(e) => *e,
                             };
                             let sel = e.id == self.selected;
-                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), egui::Sense::click());
+                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), egui::Sense::click());
                             let p = ui.painter();
-                            if sel { p.rect_filled(rect, 2.0, theme::COLOR_SELECTION); }
-                            else if resp.hovered() { p.rect_filled(rect, 2.0, theme::COLOR_RULE); }
-                            p.circle_filled(rect.left_center() + egui::vec2(7.0, 0.0), 3.0, concern_color(e.concern));
-                            let term = p.layout_no_wrap(e.term.to_string(), egui::FontId::monospace(theme::FS_SM),
+                            if sel {
+                                p.rect_filled(rect, 3.0, theme::COLOR_SELECTION);
+                                p.rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())), 0.0, theme::COLOR_GOLD_BRIGHT);
+                            } else if resp.hovered() { p.rect_filled(rect, 3.0, theme::COLOR_PANEL_2); }
+                            p.circle_filled(rect.left_center() + egui::vec2(12.0, 0.0), 3.5, concern_color(e.concern));
+                            let term = p.layout_no_wrap(e.term.to_string(), theme::strong(theme::FS_MD),
                                 if sel { theme::COLOR_GOLD_BRIGHT } else { theme::COLOR_TEXT });
                             let tw = term.size().x;
-                            p.galley(egui::pos2(rect.left() + 16.0, rect.center().y - term.size().y / 2.0), term, theme::COLOR_TEXT);
-                            let room = rect.width() - tw - 28.0;
+                            p.galley(egui::pos2(rect.left() + 24.0, rect.center().y - term.size().y / 2.0), term, theme::COLOR_TEXT);
+                            let room = rect.width() - tw - 36.0;
                             if room > 30.0 {
                                 crate::ui::grid::cell_text(p, egui::Rect::from_min_max(
-                                    egui::pos2(rect.left() + 16.0 + tw + 2.0, rect.top()), rect.right_bottom()),
-                                    e.name, theme::COLOR_TEXT_DIM, theme::FS_XS, false, false);
+                                    egui::pos2(rect.left() + 24.0 + tw + 4.0, rect.top()), rect.right_bottom()),
+                                    e.name, theme::COLOR_TEXT_DIM, theme::FS_SM, false, false);
                             }
                             if resp.clicked() { pick = Some(e.id); }
                             if sel && self.scroll_to_sel { resp.scroll_to_me(Some(egui::Align::Center)); }
@@ -279,7 +270,7 @@ impl FieldGuideView {
             });
             self.scroll_to_sel = false;
 
-            ui.separator();
+            ui.add_space(18.0);
 
             // ── Right: the selected term ──────────────────────────
             // Its own vertical layout: a ScrollArea inherits its parent's
@@ -290,31 +281,32 @@ impl FieldGuideView {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     // A comfortable reading measure (~100 characters), not the full width.
-                    ui.set_max_width((ui.available_width() - 8.0).clamp(200.0, 820.0));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new(e.term).monospace().size(theme::FS_LG + 3.0).color(theme::COLOR_GOLD_BRIGHT).strong());
-                        ui.label(egui::RichText::new(format!("\u{2014} {}", e.name)).monospace().size(theme::FS_MD).color(theme::COLOR_TEXT_DIM));
-                        ui.label(egui::RichText::new(format!(" {} ", e.concern.short())).monospace().size(theme::FS_XS)
-                            .color(egui::Color32::from_rgb(10, 10, 8)).background_color(concern_color(e.concern)));
-                    });
+                    ui.set_max_width((ui.available_width() - 8.0).clamp(200.0, 860.0));
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new(e.plain).monospace().size(theme::FS_LG).color(theme::COLOR_TEXT));
+                    ui.label(theme::lbl(e.category.label()));
+                    ui.label(egui::RichText::new(e.term).font(theme::display(theme::FS_DISPLAY_LG)).color(theme::COLOR_GOLD_BRIGHT));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        theme::sev_tag(ui, e.concern.short(), concern_color(e.concern));
+                        ui.label(egui::RichText::new(e.name).font(theme::mono(theme::FS_LG)).color(theme::COLOR_TEXT_2));
+                    });
+                    ui.add_space(10.0);
+                    ui.add(egui::Label::new(egui::RichText::new(e.plain).font(theme::mono(theme::FS_LG + 1.0)).color(theme::COLOR_TEXT)).wrap());
                     // U8: where this has really happened here — the bridge from
                     // the explanation back to the screen.
                     if let Some(s) = seen.filter(|s| !s.lines.is_empty()) {
-                        ui.add_space(6.0);
-                        egui::Frame::default().fill(theme::COLOR_GROUP_BG)
-                            .stroke(egui::Stroke::new(1.0_f32, theme::COLOR_GROUP_RULE))
-                            .inner_margin(egui::Margin::symmetric(8.0, 5.0))
-                            .show(ui, |ui| {
+                        ui.add_space(14.0);
+                        let frame = theme::panel_frame().fill(theme::COLOR_PANEL_2).inner_margin(egui::Margin::symmetric(16.0, 12.0));
+                        theme::panel_with(ui, frame, theme::COLOR_GOLD_BRIGHT, |ui| {
+                                ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("\u{25C9} SEEN ON YOUR MACHINE").monospace().size(theme::FS_XS).color(theme::COLOR_GOLD_BRIGHT));
+                                    ui.label(theme::lbl("\u{25C9} seen on your machine").color(theme::COLOR_GOLD_BRIGHT));
                                     if let Some(g) = &s.go {
                                         let label = match g {
                                             SeenGo::Place(p) => format!("go there: {} \u{2192}", p.label()),
                                             SeenGo::Program(n) => format!("go there: MONITOR \u{00B7} {} \u{2192}", n),
                                         };
-                                        if ui.small_button(egui::RichText::new(label).monospace().size(theme::FS_XS)).clicked() {
+                                        if theme::button(ui, theme::Btn::Quiet, &label, true, true).clicked() {
                                             out.push(match g {
                                                 SeenGo::Place(p) => GuideOutput::Navigate(*p),
                                                 SeenGo::Program(n) => GuideOutput::ShowProgram(n.clone()),
@@ -323,38 +315,39 @@ impl FieldGuideView {
                                     }
                                 });
                                 for l in &s.lines {
-                                    ui.label(egui::RichText::new(l).monospace().size(theme::FS_SM).color(theme::COLOR_TEXT));
+                                    ui.label(egui::RichText::new(l).font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT));
                                 }
                             });
                     }
                     // Other entries' terms inside the text link to them (U9).
                     let mut section = |ui: &mut egui::Ui, title: &str, body: &str, col: egui::Color32| {
                         if body.is_empty() { return; }
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new(title).monospace().size(theme::FS_XS).color(theme::COLOR_GOLD));
-                        if let Some(id) = glossary_text(ui, body, theme::FS_MD, col, Some(e.id)) { pick = Some(id); }
+                        ui.add_space(10.0);
+                        theme::panel_head(ui, title, None);
+                        ui.add_space(2.0);
+                        if let Some(id) = glossary_text(ui, body, theme::FS_MD + 0.5, col, Some(e.id)) { pick = Some(id); }
                     };
                     section(ui, "WHAT IT MEANS", e.means, theme::COLOR_TEXT);
                     section(ui, "SHOULD I WORRY?", e.concern.answer(), concern_color(e.concern));
                     section(ui, "OFTEN HARMLESS WHEN", e.innocent, theme::COLOR_TEXT);
                     section(ui, "WHAT TO DO", e.todo, theme::COLOR_TEXT);
                     if !e.actions.is_empty() {
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new("HOW").monospace().size(theme::FS_XS).color(theme::COLOR_GOLD));
+                        ui.add_space(10.0);
+                        theme::panel_head(ui, "how", None);
                         for a in e.actions {
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new(format!("\u{25B8} {}", a.label())).monospace()
-                                    .size(theme::FS_SM).color(theme::P_PHOSPHOR));
-                                ui.label(egui::RichText::new(a.how_today()).monospace().size(theme::FS_SM).color(theme::COLOR_TEXT_DIM));
+                                ui.label(egui::RichText::new(format!("\u{25B8} {}", a.label())).font(theme::strong(theme::FS_SM)).color(theme::P_PHOSPHOR));
+                                ui.label(egui::RichText::new(a.how_today()).font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_2));
                             });
                         }
                     }
                     if !e.places.is_empty() {
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new("WHERE YOU'LL SEE IT").monospace().size(theme::FS_XS).color(theme::COLOR_GOLD));
+                        ui.add_space(10.0);
+                        theme::panel_head(ui, "where you'll see it", None);
                         ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                             for p in e.places {
-                                if ui.small_button(egui::RichText::new(format!("{} \u{2192}", p.label())).monospace().size(theme::FS_XS))
+                                if theme::button(ui, theme::Btn::Secondary, &format!("{} \u{2192}", p.label()), true, true)
                                     .on_hover_text("Go there").clicked() {
                                     out.push(GuideOutput::Navigate(*p));
                                 }
@@ -362,13 +355,13 @@ impl FieldGuideView {
                         });
                     }
                     if !e.related.is_empty() {
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new("SEE ALSO").monospace().size(theme::FS_XS).color(theme::COLOR_GOLD));
+                        ui.add_space(10.0);
+                        theme::panel_head(ui, "see also", None);
                         ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                             for r in e.related {
                                 if let Some(re) = field_guide::get(r) {
-                                    if ui.small_button(egui::RichText::new(re.term).monospace().size(theme::FS_XS)
-                                            .color(concern_color(re.concern)))
+                                    if theme::chip(ui, false, re.term, None, None)
                                         .on_hover_text(re.plain).clicked() {
                                         pick = Some(re.id);
                                     }
@@ -377,13 +370,12 @@ impl FieldGuideView {
                         });
                     }
                     if !e.technical.is_empty() {
-                        ui.add_space(6.0);
-                        egui::CollapsingHeader::new(egui::RichText::new("TECHNICAL DETAIL").monospace()
-                                .size(theme::FS_XS).color(theme::COLOR_GOLD))
+                        ui.add_space(10.0);
+                        egui::CollapsingHeader::new(theme::lbl("technical detail").color(theme::P_PHOSPHOR))
                             .id_source(("guide_tech", e.id))
                             .default_open(false)
                             .show(ui, |ui| {
-                                ui.label(egui::RichText::new(e.technical).monospace().size(theme::FS_SM).color(theme::COLOR_TEXT_DIM));
+                                ui.add(egui::Label::new(egui::RichText::new(e.technical).font(theme::mono(theme::FS_SM)).color(theme::COLOR_TEXT_2)).wrap());
                             });
                     }
                     ui.add_space(8.0);

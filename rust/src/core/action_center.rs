@@ -47,7 +47,10 @@ pub struct AlertInput {
 #[derive(Debug, Clone, Copy)]
 pub struct SystemState {
     pub elevated: bool,
+    /// ETW name lookups are arriving (DNS-Client).
     pub etw:      bool,
+    /// ETW bytes per connection are arriving (Kernel-Network; Administrator).
+    pub etw_bytes: bool,
 }
 
 /// A frozen program (FREEZE, INTELLIGENCE_BATCH2 A1) — shown as a case so it
@@ -87,6 +90,9 @@ pub struct Subject {
     pub mac:     Option<String>,
     /// P5: the startup entry that put this program there (removable).
     pub startup: Option<crate::core::persistence::Entry>,
+    /// A frozen program that is paused right now (false: it ended, and only
+    /// its network jail is left to lift).
+    pub paused:  bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -189,6 +195,8 @@ pub fn recommend(case: &Case, acts: &[Action]) -> Option<(usize, String)> {
     let bad = case.triage.iter().filter(|t| t.mark == Mark::Bad).count();
     let all_good = !case.triage.is_empty() && case.triage.iter().all(|t| t.mark == Mark::Good);
     match case.source {
+        CaseSource::Frozen if !case.subject.paused => return find(|a| matches!(a, Action::Thaw { .. }))
+            .map(|i| (i, "The program has ended; only its network jail is left. Lift it once you're sure the file is fine.".to_string())),
         CaseSource::Frozen => return find(|a| matches!(a, Action::Thaw { .. }))
             .map(|i| (i, "It's paused until you decide: thaw it if it turns out fine, end it if it doesn't.".to_string())),
         CaseSource::System => return find(|a| matches!(a, Action::RestartAsAdmin | Action::UpdateLists | Action::ArmDeception))
@@ -261,14 +269,16 @@ pub fn build_cases(
 
     // 0. Programs you froze — held until you decide (or they auto-thaw).
     for f in frozen {
+        // Not paused any more means the process is gone: it ended (or was
+        // ended), or Windows gave its number to another program.
         let (title, concern) = if f.suspended {
             (format!("{} is frozen ({})", f.name, f.remaining), Concern::Medium)
         } else {
-            (format!("{} is still cut off from the network (frozen in an earlier session)", f.name), Concern::Low)
+            (format!("{} has ended, but its network jail is still in place", f.name), Concern::Low)
         };
         let mut evidence = vec![format!("Frozen since {}", f.since)];
         evidence.push(if f.suspended { "Paused: it isn't running until you thaw it".to_string() }
-                      else { "Running again, but its network jail is still in place".to_string() });
+                      else { "Not paused any more: the program it froze has ended".to_string() });
         evidence.push(if f.jailed { "Network jail: in place (all its traffic blocked, in and out)".to_string() }
                       else if f.path.is_empty() { "Network jail: not possible \u{2014} its file isn't known".to_string() }
                       else { "Network jail: not in place (needs Administrator)".to_string() });
@@ -279,21 +289,20 @@ pub fn build_cases(
             subject: Subject {
                 ip: None, process: Some(f.name.clone()), pids: vec![f.pid],
                 path: (!f.path.is_empty()).then(|| f.path.clone()), keys: Vec::new(), port: None, mac: None, startup: None,
+                paused: f.suspended,
             },
             count: 1, fresh: f.pid as f64, story: None, triage: Vec::new(),
         });
     }
 
-    // Latest detection alert naming each IP — the "why" for a FOE connection.
-    let mut why_by_ip: HashMap<&str, &AlertInput> = HashMap::new();
-    for a in alerts {
-        if let Some(ip) = &a.ip {
-            if is_detection(a.guide) || a.guide == "foe" {
-                let e = why_by_ip.entry(ip.as_str()).or_insert(a);
-                if a.id > e.id { *e = a; }
-            }
-        }
-    }
+    // An alert belongs to the (program, address) it names — one that names
+    // another program on the same address is that program's, never merged in.
+    let alert_fits = |a: &AlertInput, ip: &str, prog: &str|
+        a.ip.as_deref() == Some(ip) && a.exe.as_ref().map_or(true, |x| x.eq_ignore_ascii_case(prog));
+    // Latest detection alert about this program and address — the "why" for a FOE connection.
+    let why_for = |ip: &str, prog: &str| alerts.iter()
+        .filter(|a| (is_detection(a.guide) || a.guide == "foe") && alert_fits(a, ip, prog))
+        .max_by_key(|a| a.id);
 
     // 1. Live FOE connections, one case per (program, address).
     let mut foe_groups: Vec<((String, String), Vec<&ConnectionRecord>)> = Vec::new();
@@ -306,10 +315,10 @@ pub fn build_cases(
             None => foe_groups.push((k, vec![r])),
         }
     }
-    let mut foe_ips: Vec<String> = Vec::new();
+    let mut foe_pairs: Vec<(String, String)> = Vec::new(); // (address, program)
     for ((_, ip), recs) in &foe_groups {
         let r0 = recs[0];
-        let why = why_by_ip.get(ip.as_str()).copied();
+        let why = why_for(ip, &r0.process_name);
         let guide = match why {
             Some(a) if is_detection(a.guide) => a.guide,
             _ if r0.intel_hit => "intel",
@@ -357,13 +366,14 @@ pub fn build_cases(
                 port: ports.first().copied(),
                 mac: None,
                 startup: None,
+                paused: false,
             },
             count: recs.len() as u32,
             fresh: recs.iter().map(|r| r.first_seen).fold(0.0, f64::max),
             story: None,
             triage: triage_for(r0),
         });
-        foe_ips.push(ip.clone());
+        foe_pairs.push((ip.clone(), r0.process_name.clone()));
     }
 
     // 1b. Your FRIEND marks contradicted by a threat list (C7).
@@ -391,7 +401,7 @@ pub fn build_cases(
                 ip: Some(ip.clone()), process: (!r0.process_name.is_empty()).then(|| r0.process_name.clone()),
                 pids, path: (!r0.process_path.is_empty()).then(|| r0.process_path.clone()),
                 keys: recs.iter().filter(|r| live(r)).map(|r| r.key.clone()).collect(),
-                port: Some(r0.key.remote_port), mac: None, startup: None,
+                port: Some(r0.key.remote_port), mac: None, startup: None, paused: false,
             },
             count: recs.len() as u32, fresh: recs.iter().map(|r| r.first_seen).fold(0.0, f64::max),
             story: None, triage: triage_for(r0),
@@ -402,14 +412,27 @@ pub fn build_cases(
     let mut incident_procs: Vec<String> = Vec::new();
     for inc in incidents {
         let story = field_guide::describe_incident(inc);
-        let names = inc.process_names();
+        let names: Vec<String> = inc.process_names().into_iter().filter(|n| !n.trim().is_empty()).collect();
         incident_procs.extend(names.iter().map(|n| n.to_ascii_lowercase()));
-        incident_procs.push(inc.process.to_ascii_lowercase());
+        if !inc.process.is_empty() { incident_procs.push(inc.process.to_ascii_lowercase()); }
         let top = story.steps.iter().max_by_key(|(e, _)| e.concern).map(|(e, _)| e.id).unwrap_or("incident");
-        let who = if names.is_empty() { inc.process.clone() } else { names.join(" \u{2192} ") };
+        // An address-only incident (a threat-list hit on an address you
+        // marked FRIEND) has no program: it is named by its address.
+        let who = if !names.is_empty() { names.join(" \u{2192} ") }
+                  else if !inc.process.is_empty() { inc.process.clone() }
+                  else { inc.remotes.first().cloned().unwrap_or_else(|| "an address".into()) };
         let proc_name = names.last().cloned().unwrap_or_else(|| inc.process.clone());
         let recs: Vec<&ConnectionRecord> = records.iter()
             .filter(|r| inc.pids.contains(&r.pid) && live(r)).collect();
+        // The subject is ONE program of the tree (the last one): its own pids
+        // and its own file — never a relative's, or Freeze would pause one
+        // program and jail another's file.
+        let mut subj_pids: Vec<u32> = inc.members.iter()
+            .filter(|(_, n)| n.eq_ignore_ascii_case(&proc_name)).map(|(p, _)| *p).collect();
+        if subj_pids.is_empty() && inc.members.is_empty() { subj_pids = inc.pids.clone(); }
+        subj_pids.retain(|&p| p > 4);
+        subj_pids.dedup();
+        let own = |r: &&&ConnectionRecord| subj_pids.contains(&r.pid) && r.process_name.eq_ignore_ascii_case(&proc_name);
         let evidence: Vec<String> = inc.chain.iter().rev().take(EVIDENCE_LINES)
             .map(|s| if s.count > 1 { format!("{} (\u{00D7}{})", s.detail, s.count) } else { s.detail.clone() })
             .collect();
@@ -423,25 +446,26 @@ pub fn build_cases(
             evidence,
             subject: Subject {
                 ip: inc.remotes.first().cloned(),
-                process: Some(proc_name),
-                pids: inc.pids.iter().copied().filter(|&p| p > 4).collect(),
-                path: recs.iter().find(|r| !r.process_path.is_empty()).map(|r| r.process_path.clone()),
+                path: recs.iter().filter(own).find(|r| !r.process_path.is_empty()).map(|r| r.process_path.clone()),
+                process: (!proc_name.is_empty()).then(|| proc_name.clone()),
+                pids: subj_pids.clone(),
                 keys: recs.iter().filter(|r| inc.remotes.contains(&r.key.remote_addr)).map(|r| r.key.clone()).collect(),
                 port: None,
                 mac: None,
                 startup: None,
+                paused: false,
             },
             count: inc.chain.iter().map(|s| s.count.max(1)).sum(),
             fresh: inc.last_seen,
             story: Some(story),
-            triage: recs.first().map(|r| triage_for(r)).unwrap_or_default(),
+            triage: recs.iter().filter(own).next().or(recs.first()).map(|r| triage_for(r)).unwrap_or_default(),
         });
     }
 
     // 3. Detection alerts not already covered, grouped by (kind, subject).
     let mut groups: Vec<(String, Vec<&AlertInput>)> = Vec::new();
     for a in alerts {
-        if a.ip.as_ref().map_or(false, |ip| foe_ips.contains(ip)) { continue; }
+        if foe_pairs.iter().any(|(ip, p)| alert_fits(a, ip, p)) { continue; }
         if a.exe.as_ref().map_or(false, |x| incident_procs.contains(&x.to_ascii_lowercase())) { continue; }
         let subj = a.exe.clone().or_else(|| a.ip.clone()).unwrap_or_default();
         let key = format!("alert|{}|{}", a.guide, subj);
@@ -491,6 +515,7 @@ pub fn build_cases(
                 port: None,
                 mac,
                 startup: None,
+                paused: false,
             },
             count: v.len() as u32,
             fresh: latest.id as f64,
@@ -509,6 +534,10 @@ pub fn build_cases(
         cases.push(system_case("sys|etw", "etw", Concern::Low,
             "Some detections are off: Windows event tracing isn't available",
             "DIRECT-IP, DGA, CANARY, EXFIL and DNS-EXFIL need it (Administrator, or the Performance Log Users group)."));
+    } else if !sys.etw_bytes {
+        cases.push(system_case("sys|etw", "etw", Concern::Low,
+            "Some detections are off: Windows shares bytes per connection only with Administrator",
+            "Name lookups are watched. EXFIL, upload sizes, heartbeats and who-spoke-first need bytes per connection."));
     }
 
     sort_cases(&mut cases);
@@ -625,6 +654,8 @@ pub enum Action {
     UpdateGeoIp,
     /// Hostname (reverse-DNS) lookups on or off (`core::dns`).
     SetHostnameLookups(bool),
+    /// Start ThoughtSlayer when you sign in (core::autostart).
+    SetAutostart(bool),
     /// Start ThoughtSlayer again as Administrator (Windows prompt).
     RestartAsAdmin,
     ExportGuide,
@@ -646,6 +677,16 @@ pub enum Action {
     /// Remote Desktop's own switch); the exact prior setting is kept for undo.
     TurnOffFeature { target: crate::core::door_fix::Target, feature: crate::core::feature_switch::Feature },
     Dismiss { case: String, fresh: f64 },
+    /// "Remind me in 1 h": put the case away until `until` (UNIX seconds).
+    Snooze { case: String, until: f64 },
+    /// Trust a program while its file and signer stay as they are now.
+    TrustProgram(String),
+    /// Take that trust away.
+    UntrustProgram(String),
+    /// Block every connection of one program, in and out (its file).
+    BlockProgram { name: String, path: String },
+    /// Lift that block.
+    UnblockProgram { name: String, path: String },
 }
 
 /// How careful to be before running an action.
@@ -692,6 +733,7 @@ impl Action {
             Action::UpdateLists           => "Update the threat lists".into(),
             Action::UpdateGeoIp           => "Update the GeoIP database".into(),
             Action::SetHostnameLookups(on) => format!("Turn hostname lookups {}", if *on { "on" } else { "off" }),
+            Action::SetAutostart(on)      => format!("Turn Start with Windows {}", if *on { "on" } else { "off" }),
             Action::RestartAsAdmin        => "Restart as Administrator".into(),
             Action::ExportGuide           => "Export the printable Field Guide".into(),
             Action::CaseFile { process, .. } => format!("Save a case file about {}", process),
@@ -703,6 +745,11 @@ impl Action {
             Action::OpenDoor { target, scope }  => format!("Reopen {} {}", target.name, scope.label()),
             Action::TurnOffFeature { feature, .. } => format!("Turn off {}", feature.label),
             Action::Dismiss { .. }        => "Reviewed \u{2014} dismiss".into(),
+            Action::Snooze { .. }         => "Remind me in 1 h".into(),
+            Action::TrustProgram(n)       => format!("Trust {}", n),
+            Action::UntrustProgram(n)     => format!("Stop trusting {}", n),
+            Action::BlockProgram { name, .. } => format!("Block every connection from {}", name),
+            Action::UnblockProgram { name, .. } => format!("Unblock {}", name),
         }
     }
 
@@ -715,9 +762,9 @@ impl Action {
             Action::MarkFriend(_)    => "Trusts this address from now on; your mark overrides ThoughtSlayer. Undo in HISTORY.".into(),
             Action::MarkFoe(_)       => "Flags this address as dangerous from now on. Undo in HISTORY.".into(),
             Action::BlockIp(ip) if is_local(ip) =>
-                "Adds a Windows Firewall rule for an address on YOUR OWN network \u{2014} blocking your router or a shared device can cut you off. Undo in HISTORY or ALERTS \u{2192} FIREWALL.".into(),
-            Action::BlockIp(_)       => "Adds a Windows Firewall rule so nothing here can reach it. Needs Administrator. Undo in HISTORY or ALERTS \u{2192} FIREWALL.".into(),
-            Action::UnblockIp(_)     => "Removes ThoughtSlayer's firewall rules for this address. Undo in HISTORY.".into(),
+                "Blocks an address on YOUR OWN network \u{2014} blocking your router or a shared device can cut you off. Undo in HISTORY or ALERTS \u{2192} FIREWALL.".into(),
+            Action::BlockIp(_)       => "Nothing on this PC can reach it, until you lift the block. Needs Administrator. Undo in HISTORY or ALERTS \u{2192} FIREWALL.".into(),
+            Action::UnblockIp(_)     => "Removes ThoughtSlayer's blocks for this address. Undo in HISTORY.".into(),
             Action::Kick(_)          => "Cuts the live connection now. The program can reconnect unless you also block the address. Needs Administrator.".into(),
             Action::AllowForApp { .. } => "Adds this address to the program's Zero-Trust allow-list. Undo in HISTORY.".into(),
             Action::EndProcess { .. } =>
@@ -743,6 +790,10 @@ impl Action {
                 "Stops asking your DNS server for the names of the addresses you're connected to, at once. A lookup already on its way can still finish. Names programs looked up themselves still show (they're read on this PC). Undo in HISTORY.".into(),
             Action::SetHostnameLookups(true) =>
                 "Asks your usual DNS server for the name of each public address you're connected to, once per address. The query can reach the name server of whoever owns the address, so an attacker who controls it may see that someone looked. Undo in HISTORY.".into(),
+            Action::SetAutostart(true) =>
+                "Creates a Windows scheduled task that starts ThoughtSlayer with Administrator rights each time you sign in, without asking again. Turn it off here or undo in HISTORY.".into(),
+            Action::SetAutostart(false) =>
+                "Deletes the scheduled task. ThoughtSlayer then starts only when you start it. Undo in HISTORY.".into(),
             Action::RestartAsAdmin   => "Asks Windows for Administrator (the usual prompt), starts ThoughtSlayer again with full protection and closes this copy after saving. Nothing changes if you decline.".into(),
             Action::ExportGuide      => "Saves data\\field_guide.html for reading offline or printing.".into(),
             Action::CaseFile { .. }  => "Writes everything known about this program \u{2014} its file, signature, connections and why, alerts, incidents and what was done \u{2014} to data\\cases as a printable page (and a .json). It stays on this computer.".into(),
@@ -769,6 +820,13 @@ impl Action {
                     format!("Stops {} and sets it to Disabled", feature.label)
                 }),
             Action::Dismiss { .. }   => "Takes this off the list until something new happens. Undo in HISTORY.".into(),
+            Action::Snooze { .. }    => "Takes this off the list for an hour; it comes back then, even if nothing changed. Undo in HISTORY.".into(),
+            Action::TrustProgram(n)  => format!(
+                "{}'s connections read FRIEND while its file stays where it is and is signed by the same signer. A moved, swapped or re-signed file loses the trust. Every detector still watches it. Undo in HISTORY.", n),
+            Action::UntrustProgram(_) => "Its connections are judged by their evidence again. Undo in HISTORY.".into(),
+            Action::BlockProgram { name, .. } => format!(
+                "Blocks {}'s file in and out, so it can't reach anything and nothing can reach it. The program keeps running. Needs Administrator. Undo in HISTORY or ALERTS \u{2192} FIREWALL.", name),
+            Action::UnblockProgram { name, .. } => format!("Removes ThoughtSlayer's block on {}. Undo in HISTORY.", name),
         }
     }
 
@@ -778,19 +836,26 @@ impl Action {
             | Action::ShowFile(_) | Action::CopyText(_) | Action::ExportGuide | Action::CaseFile { .. } => Risk::Safe,
             Action::BlockIp(ip) if is_local(ip) => Risk::Confirm,
             Action::MarkFriend(_) | Action::MarkFoe(_) | Action::BlockIp(_) | Action::UnblockIp(_)
-            | Action::AllowForApp { .. } | Action::TrustDevice { .. } | Action::Dismiss { .. }
+            | Action::AllowForApp { .. } | Action::TrustDevice { .. } | Action::Dismiss { .. } | Action::Snooze { .. }
             | Action::Thaw { .. } | Action::Unmark(_)
             | Action::AddTuneRule { .. } | Action::RemoveTuneRule { .. }
             | Action::ZtLearn(_) | Action::KeepWatching(_) | Action::ExtendFreeze { .. }
-            | Action::OpenDoor { .. } | Action::SetHostnameLookups(false) => Risk::Undoable,
+            | Action::OpenDoor { .. } | Action::SetHostnameLookups(false) | Action::SetAutostart(false)
+            | Action::TrustProgram(_) | Action::UntrustProgram(_) | Action::UnblockProgram { .. } => Risk::Undoable,
+            // Cuts a whole program off (it may be one Windows needs): ask.
+            Action::BlockProgram { .. } => Risk::Confirm,
             // Turning lookups on starts network use: ask, like the downloads.
             Action::SetHostnameLookups(true) => Risk::Confirm,
+            Action::SetAutostart(true) => Risk::Confirm,
             // Changes what other computers can reach (and can stop sharing): ask.
             Action::CloseDoor { .. } | Action::TurnOffFeature { .. } => Risk::Confirm,
-            Action::KeepTrusting(_) => Risk::Safe,
+            // Silences a threat-list conflict: logged, with its undo.
+            Action::KeepTrusting(_) => Risk::Undoable,
             // Freeze is reversible, but it stops a program: ask (and choose the auto-thaw).
             Action::Kick(_) | Action::EndProcess { .. } | Action::ArmDeception | Action::UpdateLists | Action::UpdateGeoIp
-            | Action::Freeze { .. } | Action::RestartAsAdmin | Action::RemoveStartup(_) => Risk::Confirm,
+            | Action::Freeze { minutes: 0, .. } | Action::RestartAsAdmin | Action::RemoveStartup(_) => Risk::Confirm,
+            // A freeze with an automatic thaw stops nothing for good: undoable.
+            Action::Freeze { .. } => Risk::Undoable,
         }
     }
 
@@ -919,6 +984,13 @@ pub fn is_protected_process(name: &str) -> bool {
     n.is_empty() || PROTECTED.iter().any(|p| *p == n)
 }
 
+/// How long a Freeze from this case lasts. A remote-control tool stays
+/// frozen until you thaw it (0): an automatic thaw would hand the session
+/// back to the caller. Every Freeze a case offers uses this one rule.
+fn freeze_minutes(case: &Case) -> u32 {
+    if case.guide == "remote-control" { 0 } else { crate::core::containment::DEFAULT_FREEZE_MINUTES }
+}
+
 /// The actions that fit a case, from its Field Guide entry and what's known
 /// about its subject. Always ends with Explain and Dismiss.
 pub fn actions_for(case: &Case) -> Vec<Action> {
@@ -951,13 +1023,17 @@ pub fn actions_for(case: &Case) -> Vec<Action> {
                 // FREEZE first: it stops the program too, and can be undone.
                 // A remote-control tool stays frozen until you thaw it: an
                 // automatic thaw would hand the session back to the caller.
-                let minutes = if case.guide == "remote-control" { 0 } else { crate::core::containment::DEFAULT_FREEZE_MINUTES };
+                let minutes = freeze_minutes(case);
                 if case.source != CaseSource::Frozen {
                     for &pid in s.pids.iter().take(3) {
                         push(Action::Freeze { pid, name: p.clone(), path: s.path.clone().unwrap_or_default(), minutes });
                     }
                 }
-                for &pid in s.pids.iter().take(3) { push(Action::EndProcess { pid, name: p.clone() }); }
+                // A frozen program that has ended: nothing to end (its number
+                // may be another program's now).
+                if case.source != CaseSource::Frozen || s.paused {
+                    for &pid in s.pids.iter().take(3) { push(Action::EndProcess { pid, name: p.clone() }); }
+                }
             },
             Act::ScanFile => if let Some(path) = &s.path { push(Action::CopyText(path.clone())) },
             Act::CheckLocation => if let Some(path) = &s.path { push(Action::ShowFile(path.clone())) },
@@ -978,7 +1054,8 @@ pub fn actions_for(case: &Case) -> Vec<Action> {
     if case.source == CaseSource::Frozen {
         if let (Some(&pid), Some(p)) = (s.pids.first(), &s.process) {
             push(Action::Thaw { pid, name: p.clone() });
-            if !is_protected_process(p) { push(Action::EndProcess { pid, name: p.clone() }); }
+            // Nothing to end once it has: its number may be another program's now.
+            if s.paused && !is_protected_process(p) { push(Action::EndProcess { pid, name: p.clone() }); }
         }
     }
     // A serious live program can always be frozen, whatever flagged it
@@ -987,7 +1064,7 @@ pub fn actions_for(case: &Case) -> Vec<Action> {
         if let Some(p) = s.process.as_ref().filter(|p| !is_protected_process(p)) {
             if let Some(&pid) = s.pids.first() {
                 push(Action::Freeze { pid, name: p.clone(), path: s.path.clone().unwrap_or_default(),
-                                      minutes: crate::core::containment::DEFAULT_FREEZE_MINUTES });
+                                      minutes: freeze_minutes(case) });
             }
         }
     }
@@ -1005,7 +1082,7 @@ pub fn actions_for(case: &Case) -> Vec<Action> {
             push(Action::ZtLearn(p.clone()));
             if let Some(&pid) = s.pids.first() {
                 push(Action::Freeze { pid, name: p.clone(), path: s.path.clone().unwrap_or_default(),
-                                      minutes: crate::core::containment::DEFAULT_FREEZE_MINUTES });
+                                      minutes: freeze_minutes(case) });
             }
         }
         if let Some(path) = &s.path { push(Action::ShowFile(path.clone())); }
@@ -1017,6 +1094,10 @@ pub fn actions_for(case: &Case) -> Vec<Action> {
     push(Action::Explain(case.guide));
     match case.id.strip_prefix("probation|").and_then(|n| n.parse::<u64>().ok()) {
         Some(id) => push(Action::KeepWatching(id)),
+        // A frozen program is never put away for good: nothing new ever
+        // happens in its case, so a dismissal would hide it all session
+        // (a remote-control tool frozen until you thaw it, too). Snooze stays.
+        None if case.source == CaseSource::Frozen => {}
         None => push(Action::Dismiss { case: case.id.clone(), fresh: case.fresh }),
     }
     // THAW leads a frozen program's case.
@@ -1027,6 +1108,10 @@ pub fn actions_for(case: &Case) -> Vec<Action> {
     out
 }
 
+fn now_unix() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64()
+}
+
 // ── Dismissals (this session) ──────────────────────────────────────
 
 /// Cases the user marked reviewed. Session-only on purpose: a flagged
@@ -1034,14 +1119,26 @@ pub fn actions_for(case: &Case) -> Vec<Action> {
 #[derive(Default)]
 pub struct Dismissals {
     map: HashMap<String, f64>,
+    /// "Remind me in 1 h": case → when it comes back (UNIX seconds).
+    snoozed: HashMap<String, f64>,
 }
 
 impl Dismissals {
     pub fn dismiss(&mut self, case: &str, fresh: f64) { self.map.insert(case.to_string(), fresh); }
-    pub fn restore(&mut self, case: &str) { self.map.remove(case); }
-    /// Hidden until something newer happens in the case.
+    pub fn restore(&mut self, case: &str) { self.map.remove(case); self.snoozed.remove(case); }
+    /// Put a case away until `until` (UNIX seconds), whatever happens meanwhile.
+    pub fn snooze(&mut self, case: &str, until: f64) {
+        self.snoozed.insert(case.to_string(), until);
+        // Bounded: a snooze that ended long ago has nothing left to do.
+        if self.snoozed.len() > 256 {
+            let now = now_unix();
+            self.snoozed.retain(|_, u| *u > now);
+        }
+    }
+    /// Hidden until something newer happens in the case, or while snoozed.
     pub fn hides(&self, case: &Case) -> bool {
         self.map.get(&case.id).map_or(false, |&f| case.fresh <= f)
+            || self.snoozed.get(&case.id).map_or(false, |&u| now_unix() < u)
     }
     pub fn len(&self) -> usize { self.map.len() }
     pub fn is_empty(&self) -> bool { self.map.is_empty() }
@@ -1049,13 +1146,20 @@ impl Dismissals {
 
 // ── History ────────────────────────────────────────────────────────
 
+fn undo_default_true() -> bool { true }
+
 /// How to reverse a recorded action.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum UndoOp {
     Unblock(String),
     Block(String),
     RestoreMark { ip: String, prev: Option<Classification> },
-    RemoveAllow { process: String, ip: String, remove_policy: bool },
+    /// Undo "Allow for this app": takes back exactly what the allow added
+    /// (`cidr`: the address; `port`: the port, when the policy lists ports).
+    /// Records written before these fields existed undo the address, as they did.
+    RemoveAllow { process: String, ip: String, remove_policy: bool,
+                  #[serde(default = "undo_default_true")] cidr: bool,
+                  #[serde(default)] port: Option<u16> },
     SetDeviceTrust { mac: String, trusted: bool },
     DisarmDeception,
     Restore { case: String },
@@ -1083,6 +1187,21 @@ pub enum UndoOp {
     TurnOffFeature { target: crate::core::door_fix::Target, feature: crate::core::feature_switch::Feature },
     /// Undo switching hostname lookups: set them back.
     SetHostnameLookups(bool),
+    SetAutostart(bool),
+    /// Undo trusting a program.
+    UntrustProgram(String),
+    /// Undo taking a program's trust away: give back exactly that trust.
+    RetrustProgram(crate::core::tracker::TrustedProgram),
+    /// Undo a THAW: freeze it again (the PID is checked again first).
+    Refreeze { pid: u32, name: String, path: String, minutes: u32 },
+    /// Undo "keep trusting": show the threat-list conflict again.
+    Recontest(String),
+    /// Undo blocking a program.
+    UnblockProgram { name: String, path: String },
+    /// Undo lifting a program's block.
+    BlockProgram { name: String, path: String },
+    /// Undo a ContainTree hold (BATCH4 I-3): lift it now.
+    LiftContainment { incident: u64, names: String },
 }
 
 impl UndoOp {
@@ -1094,11 +1213,16 @@ impl UndoOp {
                 Some(c) => format!("put {} back to {}", ip, c),
                 None => format!("remove your mark on {}", ip),
             },
+            UndoOp::RemoveAllow { process, ip, cidr: false, port: Some(p), .. } => format!("remove port {} ({}) from {}'s allow-list", p, ip, process),
+            UndoOp::RemoveAllow { process, ip, port: Some(p), .. } => format!("remove {} and port {} from {}'s allow-list", ip, p, process),
             UndoOp::RemoveAllow { process, ip, .. } => format!("remove {} from {}'s allow-list", ip, process),
             UndoOp::SetDeviceTrust { trusted, .. } => if *trusted { "trust the device again".into() } else { "stop trusting the device".into() },
             UndoOp::DisarmDeception => "disarm DECEPTION".into(),
             UndoOp::Restore { .. } => "put it back on the list".into(),
             UndoOp::Thaw { name, .. } => format!("thaw {}", name),
+            UndoOp::Refreeze { name, minutes: 0, .. } => format!("freeze {} again (until you thaw it)", name),
+            UndoOp::Refreeze { name, minutes, .. } => format!("freeze {} again ({} min)", name, minutes),
+            UndoOp::Recontest(ip) => format!("show {}'s threat-list conflict again", ip),
             UndoOp::DropTuneRule { tag, process, .. } => format!("raise {} for {} again", tag, process),
             UndoOp::ReaddTuneRule { tag, process, .. } => format!("stop raising {} for {} again", tag, process),
             UndoOp::RestoreStartup { entry, .. } => format!("put \"{}\" back in {}", entry.name, entry.loc.label()),
@@ -1110,6 +1234,12 @@ impl UndoOp {
             UndoOp::RestoreFeature { label, .. } => format!("turn {} back on as it was", label),
             UndoOp::TurnOffFeature { feature, .. } => format!("turn {} off again", feature.label),
             UndoOp::SetHostnameLookups(on) => format!("turn hostname lookups {} again", if *on { "on" } else { "off" }),
+            UndoOp::SetAutostart(on) => format!("turn Start with Windows {} again", if *on { "on" } else { "off" }),
+            UndoOp::UntrustProgram(n) => format!("stop trusting {}", n),
+            UndoOp::RetrustProgram(t) => format!("trust {} again", t.name),
+            UndoOp::UnblockProgram { name, .. } => format!("unblock {}", name),
+            UndoOp::BlockProgram { name, .. } => format!("block {} again", name),
+            UndoOp::LiftContainment { names, .. } => format!("lift the containment of {}", names),
         }
     }
 }
@@ -1145,7 +1275,7 @@ pub struct History {
 impl History {
     pub fn new(data_dir: &Path) -> Self {
         let mut h = Self { path: data_dir.join("action_history.json"), records: VecDeque::new(), next_id: 1, dirty: false };
-        if let Ok(text) = fs::read_to_string(&h.path) {
+        if let Some(text) = crate::utils::fsx::read_store(&h.path) {
             match serde_json::from_str::<HistoryFile>(&text) {
                 Ok(f) => {
                     for mut r in f.records {
@@ -1180,6 +1310,24 @@ impl History {
         Some(op)
     }
 
+    /// The undo for `id` did not go through: offer it again. An undo is used
+    /// up only once it has worked (a failed restore used to vanish for good).
+    pub fn rearm_undo(&mut self, id: u64) {
+        if let Some(r) = self.records.iter_mut().find(|r| r.id == id && r.undone) {
+            r.undone = false;
+            self.dirty = true;
+        }
+    }
+
+    /// The same for an undo whose failure is only known later (it ran on a
+    /// worker): the newest used-up undo that `is` matches is offered again.
+    pub fn rearm_matching(&mut self, is: impl Fn(&UndoOp) -> bool) {
+        if let Some(r) = self.records.iter_mut().rev().find(|r| r.undone && r.undo.as_ref().map_or(false, &is)) {
+            r.undone = false;
+            self.dirty = true;
+        }
+    }
+
     /// Newest first.
     pub fn recent(&self) -> impl Iterator<Item = &ActionRecord> { self.records.iter().rev() }
     pub fn len(&self) -> usize { self.records.len() }
@@ -1207,13 +1355,30 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_undo_that_failed_is_offered_again() {
+        let dir = std::env::temp_dir().join(format!("ts_actions_rearm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let mut h = History::new(&dir);
+        let a = h.record(1.0, "Block 5.6.7.8", "requested", true, Some(UndoOp::Unblock("5.6.7.8".into())));
+        assert!(h.take_undo(a).is_some());
+        assert_eq!(h.take_undo(a), None, "used up");
+        h.rearm_undo(a);
+        assert_eq!(h.take_undo(a), Some(UndoOp::Unblock("5.6.7.8".into())), "offered again after a failure");
+        // By kind, for an undo whose failure a worker reports later.
+        h.rearm_matching(|u| matches!(u, UndoOp::Unblock(ip) if ip == "5.6.7.8"));
+        assert!(h.take_undo(a).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
     use crate::core::correlation::ChainStep;
     use crate::core::models::GeoInfo;
     use crate::core::signal::SignalKind;
 
     fn rec(ip: &str, process: &str, pid: u32, cls: Classification) -> ConnectionRecord {
         ConnectionRecord {
-            key: ConnectionKey { protocol: "TCP".into(), local_addr: "10.0.0.2".into(), local_port: 50000 + pid as u16,
+            key: ConnectionKey { protocol: "TCP".into(), owner: 0, local_addr: "10.0.0.2".into(), local_port: 50000 + pid as u16,
                                  remote_addr: ip.into(), remote_port: 443 },
             pid, state: "ESTABLISHED".into(), classification: cls, process_name: process.into(),
             process_path: format!(r"C:\apps\{process}"), parent_process_name: String::new(),
@@ -1234,7 +1399,7 @@ mod tests {
         }
     }
 
-    const SYS_OK: SystemState = SystemState { elevated: true, etw: true };
+    const SYS_OK: SystemState = SystemState { elevated: true, etw: true, etw_bytes: true };
 
     #[test]
     fn hostname_lookups_ask_first_only_when_they_start_network_use() {
@@ -1338,7 +1503,7 @@ mod tests {
 
     #[test]
     fn reduced_protection_shows_as_low_cases() {
-        let cases = build_cases(&[], &[], &[], &[], &[], SystemState { elevated: false, etw: false });
+        let cases = build_cases(&[], &[], &[], &[], &[], SystemState { elevated: false, etw: false, etw_bytes: false });
         let ids: Vec<&str> = cases.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, vec!["sys|elevated", "sys|etw"]);
         assert!(cases.iter().all(|c| c.concern == Concern::Low));
@@ -1390,6 +1555,84 @@ mod tests {
         assert_eq!(acts[0], Action::Thaw { pid: 42, name: "evil.exe".into() });
         assert!(!acts.iter().any(|a| matches!(a, Action::Freeze { .. })), "no freezing what is frozen");
         assert!(acts.iter().any(|a| matches!(a, Action::EndProcess { pid: 42, .. })));
+        assert!(!acts.iter().any(|a| matches!(a, Action::Dismiss { .. })),
+            "a frozen program is never put away for good (only snoozed)");
+        // It ended while frozen: only its jail is left, and the case says so.
+        let gone = FrozenInput { pid: 43, name: "evil.exe".into(), path: r"C:\t\evil.exe".into(),
+                                 remaining: String::new(), since: "12:00".into(), suspended: false, jailed: true };
+        let c = build_cases(&[], &[], &[], &[], &[gone], SYS_OK);
+        assert_eq!(c[0].title, "evil.exe has ended, but its network jail is still in place");
+        assert!(!c[0].evidence.iter().any(|e| e.contains("Running again")), "{:?}", c[0].evidence);
+        let acts = actions_for(&c[0]);
+        assert!(!acts.iter().any(|a| matches!(a, Action::EndProcess { .. })), "nothing to end: its number may be another program's");
+        let (i, why) = recommend(&c[0], &acts).unwrap();
+        assert!(matches!(acts[i], Action::Thaw { pid: 43, .. }) && why.contains("ended"), "{why}");
+    }
+
+    #[test]
+    fn an_incident_freezes_its_own_program_never_a_relatives_file() {
+        // chrome.exe (pid 30) started evil.exe (pid 31); chrome's record comes
+        // first and evil.exe's signal came first.
+        let mut chrome = rec("5.6.7.8", "chrome.exe", 30, Classification::Unknown);
+        chrome.process_path = r"C:\Program Files\Google\chrome.exe".into();
+        let mut evil = rec("5.6.7.8", "evil.exe", 31, Classification::Unknown);
+        evil.process_path = r"C:\Users\a\Downloads\evil.exe".into();
+        let inc = Incident {
+            id: 9, process: "evil.exe".into(), pids: vec![31, 30], remotes: vec!["5.6.7.8".into()],
+            chain: vec![ChainStep { ts: 1.0, kind: SignalKind::SpawnChain, technique: "T1059", severity: 85,
+                                    remote: None, detail: "INTEGRITY: suspicious spawn chain".into(), count: 1 }],
+            first_seen: 1.0, last_seen: 2.0,
+            members: vec![(30, "chrome.exe".into()), (31, "evil.exe".into())], ancestors: vec![],
+        };
+        let c = build_cases(&[chrome, evil], &[&inc], &[], &[], &[], SYS_OK);
+        let c = c.iter().find(|c| c.id == "inc|9").unwrap();
+        assert_eq!(c.subject.process.as_deref(), Some("evil.exe"));
+        assert_eq!(c.subject.pids, vec![31], "only the subject's own pids");
+        assert_eq!(c.subject.path.as_deref(), Some(r"C:\Users\a\Downloads\evil.exe"), "its own file, not chrome's");
+        for a in actions_for(c) {
+            if let Action::Freeze { pid, path, .. } = &a {
+                assert_eq!((*pid, path.as_str()), (31, r"C:\Users\a\Downloads\evil.exe"), "{a:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_remote_control_tool_is_never_offered_an_auto_thaw() {
+        let mut r = rec("5.6.7.8", "anydesk.exe", 40, Classification::Foe);
+        r.intel_hit = false;
+        let alerts = vec![AlertInput { id: 1, time: "12:00:00".into(), message: "REMOTE CONTROL: anydesk.exe".into(),
+                                       guide: "remote-control", ip: Some("5.6.7.8".into()), exe: Some("anydesk.exe".into()) }];
+        let cases = build_cases(&[r], &[], &alerts, &[], &[], SYS_OK);
+        let c = &cases[0];
+        assert_eq!((c.source, c.guide), (CaseSource::Connection, "remote-control"));
+        let freezes: Vec<u32> = actions_for(c).iter().filter_map(|a| match a { Action::Freeze { minutes, .. } => Some(*minutes), _ => None }).collect();
+        assert!(!freezes.is_empty());
+        assert!(freezes.iter().all(|&m| m == 0), "until you thaw it, every time: {freezes:?}");
+    }
+
+    #[test]
+    fn an_alert_about_another_program_on_a_flagged_address_stays_its_own() {
+        let records = vec![rec("5.6.7.8", "chrome.exe", 50, Classification::Foe)];
+        let alerts = vec![alert(1, "[T1071] DIRECT-IP: evil.exe \u{2192} 5.6.7.8:443", Some("5.6.7.8"), Some("evil.exe"))];
+        let cases = build_cases(&records, &[], &alerts, &[], &[], SYS_OK);
+        let foe = cases.iter().find(|c| c.source == CaseSource::Connection).unwrap();
+        assert!(!foe.evidence.iter().any(|e| e.contains("evil.exe")), "chrome's case doesn't borrow evil.exe's why: {:?}", foe.evidence);
+        assert!(cases.iter().any(|c| c.source == CaseSource::Alert && c.subject.process.as_deref() == Some("evil.exe")),
+            "evil.exe's detection stays a case of its own: {:?}", cases.iter().map(|c| &c.id).collect::<Vec<_>>());
+        // An alert naming no program still explains the address's case.
+        let alerts = vec![alert(2, "[T1071] DIRECT-IP: 5.6.7.8:443", Some("5.6.7.8"), None)];
+        assert_eq!(build_cases(&records, &[], &alerts, &[], &[], SYS_OK).len(), 1);
+    }
+
+    #[test]
+    fn every_state_change_is_logged_with_a_real_undo() {
+        assert_eq!(Action::KeepTrusting("1.2.3.4".into()).risk(), Risk::Undoable);
+        assert!(Action::KeepTrusting("1.2.3.4".into()).is_logged(), "silencing a threat-list conflict is in HISTORY");
+        assert_eq!(UndoOp::Recontest("1.2.3.4".into()).label(), "show 1.2.3.4's threat-list conflict again");
+        assert_eq!(UndoOp::Refreeze { pid: 1, name: "a.exe".into(), path: String::new(), minutes: 0 }.label(),
+                   "freeze a.exe again (until you thaw it)");
+        assert_eq!(UndoOp::Refreeze { pid: 1, name: "a.exe".into(), path: String::new(), minutes: 12 }.label(),
+                   "freeze a.exe again (12 min)");
     }
 
     #[test]
@@ -1423,7 +1666,7 @@ mod tests {
         imp.evidence = Evidence { factors: vec![Factor { weight: -60, text: "looks like an impostor: x".into() }], ..Default::default() };
         assert_eq!(triage_for(&imp)[1].mark, Mark::Bad);
         // System case: turn the protection on.
-        let sys = build_cases(&[], &[], &[], &[], &[], SystemState { elevated: false, etw: true });
+        let sys = build_cases(&[], &[], &[], &[], &[], SystemState { elevated: false, etw: true, etw_bytes: true });
         let acts = actions_for(&sys[0]);
         let (i, _) = recommend(&sys[0], &acts).unwrap();
         assert_eq!(acts[i], Action::RestartAsAdmin);

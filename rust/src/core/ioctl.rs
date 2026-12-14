@@ -212,6 +212,7 @@ impl TsConnectEvent {
             local_port: self.lport,
             remote_addr: self.remote_ip().to_string(),
             remote_port: self.rport,
+            owner: ConnectionKey::owner_for(proto, self.pid),
         }
     }
 }

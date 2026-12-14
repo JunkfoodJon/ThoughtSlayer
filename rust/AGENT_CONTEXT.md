@@ -26,8 +26,10 @@ rust/                     ← Active Rust project (this is everything)
   src/
     lib.rs                ← library crate root — declares all modules (so `cargo test` works)
     main.rs               ← thin bin: eframe entry point, viewport, uses `thoughtslayer::app`
-    app.rs                ← ThoughtSlayerApp struct, eframe::App impl (~4600 lines)
-    core/
+    app.rs                ← ThoughtSlayerApp struct, eframe::App impl (~17 000 lines)
+    core/                 (this tree lists only part of core/; `core/mod.rs` declares every module)
+      away.rs             ← AWAY: after 10+ min with no input, one line on what went online (pure; caller feeds idle time)
+      beacon.rs           ← Check-ins on a clock inside one long connection (evidence fact, never an alarm)
       behavior.rs         ← UEBA: per-process destination/timing baseline + anomaly score (BehaviorAnalyzer)
       connection_log.rs   ← Rolling history of closed connections (ConnectionLog)
       correlation.rs      ← Kill-chain correlation: signals → ranked ATT&CK incidents (CorrelationEngine)
@@ -35,27 +37,39 @@ rust/                     ← Active Rust project (this is everything)
       deception.rs        ← Active deception: honeyport tripwires + canary names (DeceptionEngine, opt-in)
       dns.rs              ← Reverse-DNS worker (getnameinfo). User switch in ACTIONS → TOOLS (data/reverse_dns.json; an unreadable file means OFF); `sent` counts real lookups
       dns_exfil.rs         ← DNS tunneling/exfil detection (DnsExfilDetector) + DGA burst (DgaDetector)
-      dns_provenance.rs   ← Which process resolved which IP; DIRECT-IP egress (DnsProvenance)
+      dns_provenance.rs   ← Which process resolved which IP; DIRECT-IP egress (DnsProvenance); seeds Windows' DNS cache at start
+      driver_service.rs   ← Install/start/stop/remove the `ts_wfp.sys` kernel service via SCM FFI (WFP_KERNEL_PLAN Phase A)
       exfil.rs            ← Per-process upload:download baseline; EXFIL inversion (ExfilDetector)
       field_guide.rs      ← Field Guide content (ENTRIES incl. Common programs), lookups (for_signal/for_message/for_state/for_process), describe_incident, search, HTML export
       action_center.rs    ← Action Center: build_cases, Action + Risk, actions_for, Dismissals, History (undo), is_protected_process
       file_intel.rs       ← Background signature + SHA-256 worker; file_meta staleness fingerprint
       signer_ledger.rs    ← Per-path hash + publisher ledger; BINARY-SWAP (SignerLedger)
       etw.rs               ← ETW kernel network telemetry: Kernel-Network + DNS-Client (EtwMonitor)
-      firewall.rs         ← Windows Firewall rule management (block/unblock IPs)
+      firewall.rs         ← Blocks (through `wfp.rs`; netsh for doors and as fallback), kicks, rule list (FirewallManager / FirewallWorker)
+      wfp.rs              ← Windows Filtering Platform filters: session (automatic) and persistent (yours) blocks; an automatic one never replaces a lasting one
+      muzzle.rs           ← MUZZLED: block filters on security software or this app, read every 2 min (read-only, needs admin)
+      soak.rs             ← Totals for the preview's `soak` run: ROUTINE share, programs NEW TODAY
+      autostart.rs        ← Start with Windows: opt-in scheduled task, Program Files copies only
       geo.rs              ← MaxMindDB GeoIP wrapper (GeoLocator)
+      ghost.rs            ← GHOST-THREAD: a connect by a thread that started outside every image (Winsock-AFD events); `thread_start` / `start_mem` also name the thread that opened a browser's password store (P-3)
       honeypot.rs         ← Honeypot scoring (HoneypotDetector / IPScore)
       ioc.rs              ← Offline IOC store: hash/domain/ASN/JA3 feeds from data/iocs/ (IocStore)
+      ioctl.rs            ← The kernel ↔ user-mode IOCTL wire format for `ts_wfp.sys` (single source of truth)
+      kernel_link.rs      ← User-mode half of the WFP driver link: blocking event pump on its own thread (KernelLink)
       lan.rs              ← LAN asset inventory: GetIpNetTable2 neighbor poll + OUI lookup (LanMonitor)
       lateral_movement.rs ← Lateral movement detector (private subnet sweeps)
       models.rs           ← ConnectionKey, ConnectionRecord, Classification, GeoInfo
       mod.rs
       playbook.rs         ← SOAR-lite response playbooks (PlaybookEngine, dry-run + kill-switch)
       port_baseline.rs    ← Learned per-process remote-port baseline (deviation alerts, persisted)
-      process_policy.rs   ← Per-process allow/deny rule engine
-      process_resolver.rs ← PID→process-name/path/signature resolver with LRU cache
+      prevalence.rs       ← Rarity: networks new to the whole PC, plus each signed publisher's learned networks (`prevalence.json`); never vouches
+      process_policy.rs   ← Per-process allow/deny rule engine; a child is held to every policied ancestor (`check_inherited`), Windows/shell processes pass nothing down
+      process_resolver.rs ← PID→process-name/path/signature resolver; parent snapshot with creation times (`NtQuerySystemInformation`, `check_live`, `walk_parents`); command line, version info
+      replay.rs           ← G7 time scrubber, pure: connections open at a moment from the connection log (`open_at`, `histogram`, `verdict_then`, `identity_then`)
       rule_engine.rs      ← Temporal + statistical behavioural rules (RuleEngine)
       scan_detector.rs    ← Port-scan / IP-sweep detection
+      service_identity.rs ← Which Windows service owns a svchost socket, and who wrote its code (ServiceDll + signature); evidence fact for hidden code (T1543.003)
+      shape.rs            ← Traffic shape: who spoke first on 443/80 (evidence fact, from ETW timestamps)
       signal.rs           ← Security-signal bus: typed detections + MITRE ATT&CK map (SecuritySignal/SignalLog)
       sniffer.rs          ← GetExtendedTcpTable/UdpTable poll sniffer, IPv4+IPv6, TCP+UDP (Sniffer)
       threat_intel.rs     ← Blocklist loader + IP membership + Spamhaus ASN-DROP (ThreatIntel)
@@ -642,14 +656,15 @@ Batch 3 section below): `rust/INTELLIGENCE_BATCH3_PLAN.md`. All new modules are 
 ## Intelligence Batch 3 (2026-09-26/27) — protect & help, Action Center / Map / Field Guide
 
 Plan, status table (§0.4) and build notes (§9): `rust/INTELLIGENCE_BATCH3_PLAN.md`. Every alert went
-through a live survey on this machine first (§0.3 "no noise"). `SignalKind::ALL` is now 37.
+through a live survey on this machine first (§0.3 "no noise"). `SignalKind::ALL` is now 38.
 
 **Protections** (pure modules in `src/core/`, fed by `app.rs`)
 - **`remote_control.rs`** (P1, REMOTE-CONTROL): remote-control tools by name/publisher, a
   stream judge on ETW bytes, gate vs `data/remote_sessions.json` → banner (END IT / I started it).
 - **`secrets_watch.rs`** (P2, BROWSER-SECRETS) + `etw::FileMonitor` (Kernel-File, its own session):
-  built, but findings go to `record_signal` only — the provider needs admin and the alert waits
-  for an elevated survey.
+  `app::raise_browser_secrets` turns a finding into an alert (toast at 75+, sound at 80+) and a signal
+  (wired 2026-10-29 after an elevated survey; the provider needs Administrator). Since Batch 4 the judge
+  also holds the real browser to the code that opened the store (`ThreadOrigin`, below).
 - **`clipboard_guard.rs`** (P3, CLIPPER): validated wallet addresses (bech32/base58check),
   clipboard listener thread, swap banner with RESTORE.
 - **`capture_watch.rs`** (P4, LISTENING): CapabilityAccessManager in-use mic/camera + upload meter;
@@ -689,6 +704,47 @@ through a live survey on this machine first (§0.3 "no noise"). `SignalKind::ALL
 **Round 3 (2026-09-28):** `core/door_usage.rs` (learns who uses each door → advice), `core/feature_switch.rs`
 (turn a door's feature off with exact undo; `FeatureWorker`), `core/geo_update.rs` (opt-in DB-IP Lite update,
 checked before use), `geo::GeoLocator::reload` / `city_info` (newest database wins; credits shown).
+
+## Detection Batch 1 follow-ups, svchost identity and Intelligence Batch 4 (2026-10-29 → 2026-10-31)
+
+Records (what was built, verified and not seen): `INTELLIGENCE_BATCH3_PLAN.md` §9 (up to 10-29),
+`SERVICE_ID_MAP_PLAN.md` (Status) and `INTELLIGENCE_BATCH4_PLAN.md` (Status, incl. "Second audit
+(2026-10-31)"). The module list is in the Repository Layout above; what each adds:
+- **Evidence facts** (`evidence.rs` `assess`): `beacon.rs` (check-in on a clock), `shape.rs` (server spoke
+  first on 443/80), `prevalence.rs` (network new to the PC −10, common 0; a publisher's learned networks:
+  usual 0, new to a mature publisher on rented hosting or a VPN −10), `service_identity.rs` (−35 / −30 / −50
+  for an unsigned or user-writable ServiceDll inside svchost). ROUTINE needs every fact ≥ 0, no clock
+  check-in, no rented server and no script host. A signature is never a pass.
+- **`ghost.rs`**: GHOST-THREAD from Winsock-AFD events 1018/1021. `thread_start(pid, tid, at)` gives a
+  thread's start module, a LoadLibrary export, a ghost `Region`, or `Hidden` (the start memory was freed or
+  made non-executable; `start_mem`, `HIDDEN_WHY`, severity 85).
+- **BROWSER-SECRETS, P-3** (`etw.rs` file events carry the issuing thread for secret-store opens only;
+  `secrets_watch::ThreadOrigin::concern`): injected code 90/70, LoadLibrary start 85, a module outside the
+  browser's folder and Windows 85 or 70, a System-class module needs a verified signature, a thread gone
+  when checked 60. A burst keeps its worst thread. Needs Administrator. `PathClass::WindowsWritable`
+  (`identity.rs`) is a Windows folder anyone can write to: user-writable, never "System".
+- **`dns_provenance.rs`**: Windows' DNS cache is read once at start (`ipconfig /displaydns`); programs
+  already running when watching began are judged (never-resolves bar 5), and their pre-watch addresses are
+  excused only for signed, non-script programs whose address the cache held at start.
+- **`persistence.rs`**: `parse_command` reads certutil, bitsadmin, msiexec, curl/wget, wmic and wrapper
+  programs (`Target.fetch` = the URL host, `Target.runner` = the program a wrapper starts); the baseline
+  records `BASELINE_FORMAT` so entries newly readable are learned once.
+- **`process_resolver.rs`**: the parent snapshot is `NtQuerySystemInformation` with creation times;
+  `check_live` re-reads a new connection's pid when its live creation time differs; `walk_parents` stops at
+  a parent created after its child (a reused pid). Also `command_line`, `version_info`,
+  `redact_command_line` (case files are redacted).
+- **`process_policy.rs`**: a child is held to every policied ancestor up to `INHERIT_DEPTH` (6), the
+  strictest wins; `"children": "free"` frees programs it starts; `passes_to_children` is false for Windows
+  and shell processes. App side: `app::inherited_policy`, a violation cuts the connection (no rule).
+- **`playbook.rs`**: `ActionKind::ContainTree` (playbook `contain-multi-stage`, shipped off and dry-run;
+  `CONTAIN_SECS` 3600). `app::contain_tree` holds a multi-stage incident's own processes to what they used
+  before it, cuts the rest, makes no firewall rule, lifts itself, Undo = `UndoOp::LiftContainment`. A
+  `playbooks.json` that couldn't be read is never overwritten (`save_blocked`).
+- **`connection_log.rs`** entries also record `process_path` and `cls_then` (verdict at the time) for
+  **`replay.rs`**; the G7 strip and band are `app::show_replay_strip` / `replay_rows_for` (MONITOR only).
+- **Ctrl K typed commands (G6)**: `app::palette_commands` (verbs block, inspect, freeze, map, case, trust,
+  log, kick; `palette_verb_items` applies the same checks as the MONITOR menus).
+- **`away.rs`**: AWAY, fed by `intent::idle_secs` once a frame.
 
 ## Elevation (Administrator) requirement
 
@@ -788,7 +844,7 @@ Blocklists are downloaded on-demand via "UPDATE LISTS" button.
 
 ```powershell
 cd rust
-cargo test --lib  # the library unit tests (434 on 2026-09-29), unelevated
+cargo test --lib  # the library unit tests (528 pass + 11 ignored on 2026-10-31), unelevated
 cargo check --all-targets   # must stay at zero code warnings (the 2 GeoLite2 build notes are expected)
 ```
 
@@ -827,7 +883,7 @@ cargo check --all-targets   # must stay at zero code warnings (the 2 GeoLite2 bu
    that could coincide across frames or tabs.
 4. **Windows-only** — `tray_icon`, `FirewallManager`, and the sniffer all use Windows API.
    `#[cfg(target_os = "windows")]` guards the tray fields.
-5. **Sniffer is poll-based** — no raw packet capture; uses `netstat -n` / `netsh` output.
+5. **Sniffer is poll-based** — no raw packet capture; it polls `GetExtendedTcpTable` / `GetExtendedUdpTable`.
 6. **process_resolver cache TTL** — cached entries expire after 60s; empty paths force refresh.
 7. **ProcessResolver::resolve** returns early if `now - cached.cached_at < CACHE_TTL && !cached.path.is_empty()`.
 8. **MUST_BE_SIGNED list** — do NOT add browsers (chrome, firefox, etc.) — they load
@@ -904,3 +960,17 @@ All features below are implemented and building:
 | Action Center v1 (2026-09-25) — ACTIONS view (F2): NEEDS YOU cases (FOE connections / incidents / detection alerts / reduced protection), typed actions with Safe/Undoable/Confirm risk, TOOLS, HISTORY with undo (data/action_history.json); ELEVATED RISK counts only detection-path alerts (AlertPanel::push_threat/threat_count); Field Guide gained Common programs + incident stories; toolbar table controls only in MONITOR, status items give way when narrow | ✅ |
 | Field Guide (2026-09-25) — GUIDE top-level view (F1, ← BACK), core/field_guide.rs content + exhaustive SignalKind coverage, Explain on alerts / incident steps / table rows / map markers, dashboard + header hover text from the guide, printable HTML export; typed `Act` = Action Center hooks. Also: map right-click lists every connection behind a marker; preview harness uses its own ETW session | ✅ |
 | Detection Batch 1 (DETECTION_BATCH1_PLAN.md, 2026-09-25) — DIRECT-IP (dns_provenance.rs; DNS-Client 3018 cache events now consumed alongside 3020), BINARY-SWAP (signer_ledger.rs; cached signatures re-verified when a file's size/mtime changes), DGA (dns_exfil.rs `looks_generated`), CANARY (canary.rs + deception config), EXFIL (exfil.rs; `BehaviorAnalyzer::novelty`); sniffer marks inbound (accepted) connections; `ProcessResolver::start_time` | ✅ |
+
+## Batch 5: weak spots and paste-trap (2026-12-14)
+
+Record: `INTELLIGENCE_BATCH5_PLAN.md` (Status).
+- **`wfp.rs`**: our own provider and sublayer; a filter is named like the netsh rule it replaces, so
+  `parse_rule_name`, the viewer and undo are unchanged. `FwOrigin::life()` decides: tripwire, SOAR and
+  policy blocks are `Life::Session` (gone when the process ends); everything you ask for is persistent.
+  Door (port) rules are still netsh. These filters don't show in Windows Defender Firewall's window.
+- **`ConnectionKey.owner`**: the pid for UDP, 0 for TCP. Build it with `ConnectionKey::owner_for`.
+- **`PathClass::replaceable()`** = `user_writable()` or a per-user install: use it in tamper checks only;
+  "is it installed?" keeps `user_writable()`.
+- **`clipboard_guard::paste_trap`**: judged on the listener thread when a browser writes the clipboard;
+  only a `PasteTrap` (no text) leaves it. Test samples stay short and inert (`.invalid` hosts): realistic
+  attack lines on a command line are flagged by Windows Defender.

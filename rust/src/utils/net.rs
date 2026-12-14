@@ -35,12 +35,12 @@ const SPECIAL_V6: &[&str] = &[
     "::1/128",
     "::/128",
     "::ffff:0:0/96",
-    "64:ff9b::/96",
+    // Not here: 64:ff9b::/96 (NAT64), 2002::/16 (6to4) and 2001::/23
+    // (Teredo). Those wrap a PUBLIC host; listing them made every such peer
+    // "local", so FRIEND, before any list or detector looked at it.
     "100::/64",
-    "2001::/23",
     "2001:db8::/32",
     "2001:10::/28",
-    "2002::/16",
     "fe80::/10",
     "ff00::/8",
 ];
@@ -205,6 +205,16 @@ pub fn port_from_raw(raw: u32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transition_addresses_wrap_public_hosts() {
+        // NAT64, 6to4, Teredo: the peer behind them is on the internet.
+        for ip in ["64:ff9b::808:808", "2002:808:808::1", "2001:0:4136:e378:8000:63bf:3fff:fdd2"] {
+            assert!(!is_local_ip(ip), "{ip} must not read as local");
+        }
+        assert!(is_local_ip("fe80::1"));
+        assert!(is_local_ip("::1"));
+    }
 
     #[test]
     fn normalize_strips_zone_and_maps_v4() {

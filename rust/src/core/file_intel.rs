@@ -10,8 +10,9 @@
 //! re-runs the checks that depend on it (masquerade, IOC hash). Results are
 //! cached by the caller, so each binary is verified at most once per session.
 
-use std::collections::HashSet;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::collections::{HashSet, VecDeque};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::core::process_resolver::ProcessResolver;
 use crate::core::provenance::{self, Motw};
@@ -35,6 +36,9 @@ pub struct FileVerdict {
     pub motw:    Option<Motw>,
     /// File creation time (UNIX seconds), for "downloaded N minutes ago".
     pub created: Option<f64>,
+    /// What the file says about itself (company / product): a claim, read
+    /// here so the UI thread never reads files.
+    pub version: Option<crate::core::process_resolver::VersionInfo>,
 }
 
 /// (size in bytes, last-write time in ns since the UNIX epoch) — a cheap
@@ -48,11 +52,60 @@ pub fn file_meta(path: &str) -> Option<(u64, u64)> {
     Some((m.len(), mtime))
 }
 
+/// At most this many jobs wait. When full, the newest ordinary job is dropped
+/// (its caller asks again the next time it sees the file); an urgent job
+/// never makes way for an ordinary one.
+const MAX_QUEUED: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq)]
+struct Job {
+    path:   String,
+    hash:   bool,
+    urgent: bool,
+}
+
+/// The worker's queue: ordinary jobs in order, urgent ones (a Windows-folder
+/// module a browser-secrets finding is waiting on) in front, in order.
+#[derive(Default)]
+struct JobQueue {
+    jobs:   VecDeque<Job>,
+    closed: bool,
+}
+
+impl JobQueue {
+    /// Queue `job`; returns the path dropped to stay within `MAX_QUEUED`.
+    fn push(&mut self, job: Job) -> Option<String> {
+        if job.urgent {
+            let at = self.jobs.iter().take_while(|j| j.urgent).count();
+            self.jobs.insert(at, job);
+        } else {
+            self.jobs.push_back(job);
+        }
+        if self.jobs.len() <= MAX_QUEUED { return None; }
+        let drop_at = self.jobs.iter().rposition(|j| !j.urgent).unwrap_or(self.jobs.len() - 1);
+        self.jobs.remove(drop_at).map(|j| j.path)
+    }
+
+    /// Move a queued ordinary job for `path` to the urgent lane.
+    fn promote(&mut self, path: &str) -> bool {
+        let Some(i) = self.jobs.iter().position(|j| !j.urgent && j.path == path) else { return false };
+        let mut j = self.jobs.remove(i).expect("present");
+        j.urgent = true;
+        self.push(j);
+        true
+    }
+
+    fn pop(&mut self) -> Option<Job> { self.jobs.pop_front() }
+}
+
+type Shared = Arc<(Mutex<JobQueue>, Condvar)>;
+
 /// Fails closed: if the worker thread can't be spawned or has died, requests
 /// are verified synchronously (slow, but never left "verifying…" forever —
 /// which would keep masquerade detection off for that binary).
 pub struct FileIntelWorker {
-    tx:       Option<Sender<(String, bool)>>,
+    queue:    Option<Shared>,
+    thread:   Option<std::thread::JoinHandle<()>>,
     rx:       Option<Receiver<FileVerdict>>,
     pending:  HashSet<String>,
     sync_out: Vec<FileVerdict>,
@@ -60,20 +113,29 @@ pub struct FileIntelWorker {
 
 impl FileIntelWorker {
     pub fn spawn() -> Self {
-        let (job_tx, job_rx) = mpsc::channel::<(String, bool)>();
+        let queue: Shared = Arc::new((Mutex::new(JobQueue::default()), Condvar::new()));
         let (out_tx, out_rx) = mpsc::channel::<FileVerdict>();
+        let q = queue.clone();
         let spawned = std::thread::Builder::new()
             .name("file_intel".into())
-            .spawn(move || {
-                for (path, want_hash) in job_rx {
-                    if out_tx.send(Self::verify(path, want_hash)).is_err() { break; }
-                }
+            .spawn(move || loop {
+                let job = {
+                    let (m, cv) = &*q;
+                    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(j) = g.pop() { break Some(j); }
+                        if g.closed { break None; }
+                        g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let Some(j) = job else { break };
+                if out_tx.send(Self::verify(j.path, j.hash)).is_err() { break; }
             });
         match spawned {
-            Ok(_) => Self { tx: Some(job_tx), rx: Some(out_rx), pending: HashSet::new(), sync_out: Vec::new() },
+            Ok(h) => Self { queue: Some(queue), thread: Some(h), rx: Some(out_rx), pending: HashSet::new(), sync_out: Vec::new() },
             Err(e) => {
                 log::error!("file-intel worker could not start ({e}); verifying synchronously");
-                Self { tx: None, rx: None, pending: HashSet::new(), sync_out: Vec::new() }
+                Self { queue: None, thread: None, rx: None, pending: HashSet::new(), sync_out: Vec::new() }
             }
         }
     }
@@ -84,22 +146,50 @@ impl FileIntelWorker {
         let sha256 = if want_hash { hash::sha256_file(&path) } else { None };
         let motw = provenance::read_motw(&path);
         let created = provenance::created_unix(&path);
-        FileVerdict { path, signed, signer, sha256, hashed: want_hash, meta, motw, created }
+        let version = crate::core::process_resolver::version_info(&path);
+        FileVerdict { path, signed, signer, sha256, hashed: want_hash, meta, motw, created, version }
+    }
+
+    /// The worker, if it is still alive (else requests verify synchronously).
+    fn live_queue(&mut self) -> Option<Shared> {
+        if self.thread.as_ref().map_or(true, |h| h.is_finished()) {
+            if self.queue.is_some() { log::error!("file-intel worker is gone; verifying synchronously"); }
+            self.queue = None;
+        }
+        self.queue.clone()
+    }
+
+    fn enqueue(&mut self, path: &str, want_hash: bool, urgent: bool) {
+        let Some(q) = self.live_queue() else {
+            self.sync_out.push(Self::verify(path.to_string(), want_hash));
+            return;
+        };
+        let (m, cv) = &*q;
+        let dropped = m.lock().unwrap_or_else(|e| e.into_inner())
+            .push(Job { path: path.to_string(), hash: want_hash, urgent });
+        self.pending.insert(path.to_string());
+        if let Some(d) = dropped { self.pending.remove(&d); }
+        cv.notify_one();
     }
 
     /// Queue `path` (deduplicated while in flight). `want_hash` also computes
     /// the SHA-256 (only needed when IOC hash feeds are loaded).
     pub fn request(&mut self, path: &str, want_hash: bool) {
         if path.is_empty() || self.pending.contains(path) { return; }
-        if let Some(tx) = &self.tx {
-            if tx.send((path.to_string(), want_hash)).is_ok() {
-                self.pending.insert(path.to_string());
-                return;
+        self.enqueue(path, want_hash, false);
+    }
+
+    /// Queue `path` in front of ordinary jobs (or move it there if it is
+    /// already waiting): a finding is waiting on this signature (BATCH4 R2).
+    pub fn request_urgent(&mut self, path: &str) {
+        if path.is_empty() { return; }
+        if self.pending.contains(path) {
+            if let Some(q) = self.live_queue() {
+                q.0.lock().unwrap_or_else(|e| e.into_inner()).promote(path);
             }
-            log::error!("file-intel worker is gone; verifying synchronously");
-            self.tx = None;
+            return;
         }
-        self.sync_out.push(Self::verify(path.to_string(), want_hash));
+        self.enqueue(path, false, true);
     }
 
     pub fn is_pending(&self, path: &str) -> bool { self.pending.contains(path) }
@@ -114,6 +204,43 @@ impl FileIntelWorker {
             }
         }
         out
+    }
+}
+
+impl Drop for FileIntelWorker {
+    fn drop(&mut self) {
+        if let Some(q) = &self.queue {
+            q.0.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+            q.1.notify_all();
+        }
+    }
+}
+
+/// Round 3, R2: urgent jobs go in front (in order), a waiting job can be
+/// moved there, and the queue stays bounded without dropping urgent work.
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    fn job(p: &str, urgent: bool) -> Job { Job { path: p.into(), hash: false, urgent } }
+
+    #[test]
+    fn urgent_jobs_go_first_and_the_queue_stays_bounded() {
+        let mut q = JobQueue::default();
+        for p in ["a", "b", "c"] { assert!(q.push(job(p, false)).is_none()); }
+        q.push(job("u1", true));
+        q.push(job("u2", true));
+        assert!(q.promote("c"));
+        assert!(!q.promote("zz"));
+        let order: Vec<String> = std::iter::from_fn(|| q.pop()).map(|j| j.path).collect();
+        assert_eq!(order, vec!["u1", "u2", "c", "a", "b"]);
+        // Full: the newest ordinary job makes way, never an urgent one.
+        let mut q = JobQueue::default();
+        for i in 0..MAX_QUEUED { q.push(job(&format!("n{i}"), false)); }
+        assert_eq!(q.push(job("late", false)).as_deref(), Some("late"));
+        assert_eq!(q.push(job("urgent", true)).as_deref(), Some(format!("n{}", MAX_QUEUED - 1).as_str()));
+        assert_eq!(q.jobs.len(), MAX_QUEUED);
+        assert_eq!(q.pop().map(|j| j.path).as_deref(), Some("urgent"));
     }
 }
 

@@ -112,7 +112,10 @@ impl SideloadWorker {
 
     /// Scan `pid` (running `exe`) once per session.
     pub fn request(&mut self, pid: u32, exe: &str) {
-        if pid <= 4 || exe.trim().is_empty() || self.scanned.len() >= MAX_SCANNED { return; }
+        if pid <= 4 || exe.trim().is_empty() { return; }
+        // Full: start the set over. (It used to refuse every new process for
+        // the rest of the session; `reported` still keeps findings to once each.)
+        if self.scanned.len() >= MAX_SCANNED { self.scanned.clear(); }
         if !self.scanned.insert((pid, exe.to_lowercase())) { return; }
         if let Some(tx) = &self.tx { let _ = tx.send((pid, exe.to_string())); }
     }
@@ -129,6 +132,9 @@ impl SideloadWorker {
         out
     }
 }
+
+/// Full paths of every module loaded in `pid` (empty if it can't be read).
+pub fn modules_of(pid: u32) -> Vec<String> { ffi::modules(pid) }
 
 #[cfg(windows)]
 mod ffi {

@@ -44,9 +44,13 @@ try {
     $bmp.Dispose()
     "saved $Out ${w}x${ht} at ($($r.L),$($r.T)); pid $($p.Id)"
 } finally {
+    # The actions:freeze hook pauses a ping child of the preview; a force-kill
+    # can't thaw it, so end that child (only the preview's own) first.
+    Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='PING.EXE'" -ErrorAction SilentlyContinue |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-    # A force-killed preview can't stop its ETW session. Stop ONLY the
-    # preview's own session; the live app's "ThoughtSlayerETW" is never touched.
+    # A force-killed preview can't stop its ETW sessions. Stop ONLY the
+    # preview's own two (network, file); the live app's "ThoughtSlayerETW" is never touched.
     Start-Sleep -Milliseconds 500
-    logman stop ThoughtSlayerETW-Preview -ets 2>&1 | Out-Null
+    foreach ($n in 'ThoughtSlayerETW-Preview', 'ThoughtSlayerETW-Preview-File') { logman stop $n -ets 2>&1 | Out-Null }
 }

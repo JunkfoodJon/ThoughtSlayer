@@ -32,6 +32,18 @@ pub struct ConnectionKey {
     pub local_port:  u16,
     pub remote_addr: String,
     pub remote_port: u16,
+    /// UDP only: the process that holds the endpoint. Several programs can
+    /// hold one UDP port (5353, 1900), and each gets its own row. 0 for TCP,
+    /// where the two ends already name one connection.
+    #[serde(default)]
+    pub owner:       u32,
+}
+
+impl ConnectionKey {
+    /// The `owner` a key of `protocol` carries for process `pid`.
+    pub fn owner_for(protocol: &str, pid: u32) -> u32 {
+        if protocol == "UDP" { pid } else { 0 }
+    }
 }
 
 // ── GeoInfo ────────────────────────────────────────────────────────

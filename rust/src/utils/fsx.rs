@@ -122,6 +122,22 @@ pub fn quarantine(path: &Path) -> Option<std::path::PathBuf> {
     moved
 }
 
+/// Read a data store's text. `None` when the file isn't there (a fresh
+/// start), and also when it is there but can't be read as text (saved in
+/// another encoding by an editor, damaged, locked) — but then it is moved
+/// aside first. Loading such a file as "empty" let the next save replace it.
+pub fn read_store(path: &Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            let bad = quarantine(path);
+            log::warn!("{} couldn't be read ({}); preserved as {:?}", path.display(), e, bad);
+            None
+        }
+    }
+}
+
 /// Drain quarantine events for display.
 pub fn take_quarantined() -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
     QUARANTINED.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
@@ -130,6 +146,27 @@ pub fn take_quarantined() -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_store_that_is_there_but_unreadable_is_moved_aside() {
+        let dir = std::env::temp_dir().join(format!("ts_fsx_read_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("store.json");
+        assert_eq!(read_store(&p), None, "missing: a fresh start");
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "nothing created for a missing file");
+        std::fs::write(&p, "{\"a\":1}").unwrap();
+        assert_eq!(read_store(&p).as_deref(), Some("{\"a\":1}"));
+        // UTF-16 with a BOM (what Notepad's \"Unicode\" writes): not valid UTF-8.
+        std::fs::write(&p, [0xFFu8, 0xFE, b'{', 0, 0xE9, 0xD8, b'}', 0]).unwrap();
+        assert_eq!(read_store(&p), None);
+        assert!(!p.exists(), "moved aside, so a save can't overwrite it");
+        let kept: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("store.json.bad-")).collect();
+        assert_eq!(kept.len(), 1, "the original is preserved");
+        let _ = take_quarantined();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn write_atomic_replaces_and_leaves_no_temp() {

@@ -46,6 +46,11 @@ impl ProcBaseline {
 struct BaselineFile {
     #[serde(default)]
     profiles: HashMap<String, Vec<u16>>,
+    /// Observations per process, so a profile loads as trained only if it
+    /// was. Absent in files written before this field (those load trained,
+    /// as they always did).
+    #[serde(default)]
+    obs: HashMap<String, u32>,
 }
 
 pub struct PortBaselineDetector {
@@ -104,13 +109,17 @@ impl PortBaselineDetector {
     fn load(&mut self) {
         let text = match fs::read_to_string(&self.path) {
             Ok(t) => t,
-            Err(_) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            // There, but unreadable as text (saved in another encoding, say):
+            // set it aside, or the next save would replace it with an empty one.
+            Err(_) => { let _ = crate::utils::fsx::quarantine(&self.path); return; }
         };
         let file: BaselineFile = match serde_json::from_str(&text) {
             Ok(f) => f,
             Err(_) => { let _ = crate::utils::fsx::quarantine(&self.path); return; }
         };
         let mut dropped = 0usize;
+        let obs = file.obs;
         for (proc, ports) in file.profiles {
             // A pooled profile from before placeholders were excluded: it
             // describes no single program. Dropped (and the store rewritten
@@ -118,8 +127,12 @@ impl PortBaselineDetector {
             if is_placeholder_name(&proc) { dropped += 1; continue; }
             let mut b = ProcBaseline::new();
             b.ports = ports.into_iter().collect();
-            b.learned = true;            // a persisted baseline is already trained
-            b.obs_count = MIN_OBS + 1;
+            match obs.get(&proc) {
+                // As trained as it was when saved (a program seen once used
+                // to alert on its next new port after any restart).
+                Some(&n) => { b.obs_count = n; b.learned = n > MIN_OBS; }
+                None => { b.learned = true; b.obs_count = MIN_OBS + 1; }
+            }
             self.profiles.insert(proc.to_lowercase(), b);
         }
         if dropped > 0 {
@@ -154,7 +167,10 @@ impl PortBaselineDetector {
                 (k.clone(), ports)
             })
             .collect();
-        let file = BaselineFile { profiles };
+        let obs = self.profiles.iter()
+            .map(|(k, v)| (k.clone(), if v.learned { v.obs_count.max(MIN_OBS + 1) } else { v.obs_count }))
+            .collect();
+        let file = BaselineFile { profiles, obs };
         if let Ok(json) = serde_json::to_string_pretty(&file) {
             let _ = crate::utils::fsx::write_atomic(&self.path, json);
         }

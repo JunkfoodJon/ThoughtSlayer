@@ -76,7 +76,8 @@ pub struct DoorUsage {
 impl DoorUsage {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join("door_usage.json");
-        let doors = match std::fs::read_to_string(&path) {
+        // `read_store`: missing = fresh start; there but unreadable = moved aside.
+        let doors = match crate::utils::fsx::read_store(&path).ok_or(()) {
             Ok(t) => match serde_json::from_str::<UsageFile>(&t) {
                 Ok(f) => f.doors,
                 Err(_) => { let _ = crate::utils::fsx::quarantine(&path); HashMap::new() }

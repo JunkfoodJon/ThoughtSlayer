@@ -29,6 +29,11 @@ own machine: no account, no cloud, no telemetry.
     unsigned one;
   - decoy files and decoy hostnames that only something snooping would touch;
   - clipboard wallet-address swaps, and microphone or camera use;
+  - a web page putting a "paste this into Run" command on your clipboard (the ClickFix
+    trick);
+  - block filters that silence security software or ThoughtSlayer itself;
+  - scripts and tools looking up public blockchain nodes, a way malware hides where it
+    gets its orders;
   - new programs set to start with Windows;
   - USB drives, remote-control tools, and data being staged before an upload.
 
@@ -40,7 +45,11 @@ own machine: no account, no cloud, no telemetry.
   feature off. Both can be undone.
 - **Lets you act.** Right-click to end a connection, block an address, freeze a program
   (pause it and cut its network), or build a per-app allow-list (POLICY). The ACTIONS page lists
-  what needs you and keeps a history with undo.
+  what needs you and keeps a history with undo. Blocks are Windows Filtering Platform
+  filters, so Windows Defender Firewall's window doesn't show them; ALERTS → FIREWALL lists
+  them all. Blocks ThoughtSlayer makes on its own end when it closes.
+- **Starts with Windows, if you want.** Off by default; switch it on in ACTIONS → TOOLS. It
+  is offered only for an install under Program Files.
 - **Explains itself.** The GUIDE page (F1) explains every term, signal and screen in
   plain words.
 
@@ -77,7 +86,8 @@ Get the latest version from the [Releases page](https://github.com/JunkfoodJon/T
 Or build it yourself from source (below).
 
 **Uninstalling:** use Settings → Apps. The uninstaller asks whether to remove ThoughtSlayer's
-firewall rules and your ThoughtSlayer data; the answer to both is no unless you say yes. If you
+blocks (its filters and firewall rules) and your ThoughtSlayer data; the answer to both is no
+unless you say yes. It always removes the Start with Windows task. If you
 turned a Windows feature off in EXPOSURE, or armed DECEPTION, undo those in ThoughtSlayer first:
 the uninstaller doesn't change them.
 
@@ -85,7 +95,7 @@ the uninstaller doesn't change them.
 
 - Windows 11, 64-bit. Windows 10 should work but hasn't been tested.
 - **Administrator rights.** The program asks for them at start (UAC). They are needed to
-  write firewall rules, end connections, and see which program owns each connection.
+  block, end connections, and see which program owns each connection.
 - A graphics driver with OpenGL support. Almost every PC has one; some bare virtual
   machines don't.
 

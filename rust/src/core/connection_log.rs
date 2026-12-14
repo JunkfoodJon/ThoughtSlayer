@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::models::{Classification, ConnectionKey, GeoInfo};
 
-const MAX_ENTRIES: usize = 10_000;
+pub const MAX_ENTRIES: usize = 10_000;
 
 // ── LogEntry ───────────────────────────────────────────────────────
 
@@ -26,8 +26,18 @@ pub struct LogEntry {
     pub protocol:       String,
     pub pid:            u32,
     pub process_name:   String,
+    /// The program's file when the entry was made ("" in logs written
+    /// before it was recorded): replay names no file it didn't record.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub process_path:   String,
     pub state:          String,
+    /// The verdict now: later marks and re-judgements rewrite it.
     pub classification: Classification,
+    /// The verdict when the connection was logged (None in logs written
+    /// before it was recorded): what replay shows, never rewritten by
+    /// `reclassify`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cls_then:       Option<Classification>,
     pub duration:       f64,
     pub geo:            Option<GeoInfo>,
     pub still_active:   bool,
@@ -71,6 +81,7 @@ impl ConnectionLog {
         pid: u32,
         state: &str,
         process_name: &str,
+        process_path: &str,
         classification: Classification,
     ) -> u64 {
         // Evict oldest if at capacity. Only drop the key mapping if it still
@@ -105,8 +116,10 @@ impl ConnectionLog {
             protocol:       key.protocol.clone(),
             pid,
             process_name:   process_name.to_string(),
+            process_path:   process_path.to_string(),
             state:          state.to_string(),
             classification,
+            cls_then:       Some(classification),
             duration:       0.0,
             geo:            None,
             still_active:   true,
@@ -183,6 +196,8 @@ impl ConnectionLog {
 
     /// Re-label the newest logged entry for exactly this connection (used when
     /// a verdict arrives after the fact, e.g. a background signature check).
+    /// While that connection is still open the new verdict is also its
+    /// verdict "then"; once closed, only today's verdict changes.
     /// Returns whether an entry was found.
     pub fn reclassify_latest(&mut self, key: &ConnectionKey, cls: Classification) -> bool {
         let hit = self.entries.iter_mut().rev().find(|e| {
@@ -193,6 +208,7 @@ impl ConnectionLog {
         match hit {
             Some(e) => {
                 if e.classification != cls { e.classification = cls; self.dirty.set(true); }
+                if e.still_active && e.cls_then != Some(cls) { e.cls_then = Some(cls); self.dirty.set(true); }
                 true
             }
             None => false,
@@ -201,7 +217,7 @@ impl ConnectionLog {
 
     /// Re-label every logged entry for `ip` (user marked it FRIEND/FOE/UNKNOWN),
     /// so the LOG tab and the MAP — which draws from the log — stop showing the
-    /// stale verdict.
+    /// stale verdict. The verdict at the time (`cls_then`) is kept for replay.
     pub fn reclassify(&mut self, ip: &str, cls: Classification) {
         let mut changed = false;
         for e in self.entries.iter_mut().filter(|e| e.remote_addr == ip) {
@@ -217,6 +233,10 @@ impl ConnectionLog {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+
+    /// Tests elsewhere set entry times (the log stamps "now").
+    #[cfg(test)]
+    pub fn entries_mut_for_tests(&mut self) -> &mut VecDeque<LogEntry> { &mut self.entries }
 
     /// Save entries to a JSON file.  Only the entries Vec is stored;
     /// the in-memory maps are cheap to rebuild on load.
@@ -236,9 +256,19 @@ impl ConnectionLog {
     /// absent or malformed.  The caller should set `next_id` to one
     /// past the max entry_id found in the returned log.
     pub fn load(path: &Path) -> Option<Self> {
-        let data = std::fs::read_to_string(path).ok()?;
-        let mut entries: VecDeque<LogEntry> = serde_json::from_str::<Vec<LogEntry>>(&data)
-            .ok()?.into_iter().collect();
+        let data = match std::fs::read_to_string(path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            // There but unreadable or malformed: the caller starts an empty
+            // log and the next save would overwrite up to 10,000 entries.
+            // Move the file aside first (the app says so in ALERTS).
+            Err(_) => { crate::utils::fsx::quarantine(path); return None; }
+        };
+        let parsed = match serde_json::from_str::<Vec<LogEntry>>(&data) {
+            Ok(v) => v,
+            Err(_) => { crate::utils::fsx::quarantine(path); return None; }
+        };
+        let mut entries: VecDeque<LogEntry> = parsed.into_iter().collect();
 
         // Clamp to ring-buffer size
         while entries.len() > MAX_ENTRIES {
@@ -265,6 +295,7 @@ impl ConnectionLog {
                 local_port:  entry.local_port,
                 remote_addr: entry.remote_addr.clone(),
                 remote_port: entry.remote_port,
+                owner:       ConnectionKey::owner_for(&entry.protocol, entry.pid),
             };
             // Only track still-active entries in key_to_id (closed ones are
             // no longer indexable by key, matching original add/close semantics).
@@ -286,7 +317,7 @@ mod tests {
     use super::*;
 
     fn key(port: u16) -> ConnectionKey {
-        ConnectionKey { protocol: "TCP".into(), local_addr: "10.0.0.2".into(), local_port: port,
+        ConnectionKey { protocol: "TCP".into(), owner: 0, local_addr: "10.0.0.2".into(), local_port: port,
                         remote_addr: "1.2.3.4".into(), remote_port: 443 }
     }
 
@@ -294,7 +325,7 @@ mod tests {
     fn close_finds_entries_after_ring_eviction() {
         let mut log = ConnectionLog::new();
         log.max_entries = 3;
-        for p in 0..5 { log.add(&key(p), 1, "ESTABLISHED", "a.exe", Classification::Unknown); }
+        for p in 0..5 { log.add(&key(p), 1, "ESTABLISHED", "a.exe", "", Classification::Unknown); }
         assert_eq!(log.len(), 3);
         log.close_entry(&key(3));
         let e = log.entries().iter().find(|e| e.local_port == 3).unwrap();
@@ -306,9 +337,9 @@ mod tests {
     fn evicting_old_entry_keeps_newer_mapping_for_reused_key() {
         let mut log = ConnectionLog::new();
         log.max_entries = 2;
-        log.add(&key(7), 1, "ESTABLISHED", "a.exe", Classification::Unknown); // id 0
-        log.add(&key(7), 1, "ESTABLISHED", "a.exe", Classification::Unknown); // id 1 reuses key
-        log.add(&key(8), 1, "ESTABLISHED", "a.exe", Classification::Unknown); // evicts id 0
+        log.add(&key(7), 1, "ESTABLISHED", "a.exe", "", Classification::Unknown); // id 0
+        log.add(&key(7), 1, "ESTABLISHED", "a.exe", "", Classification::Unknown); // id 1 reuses key
+        log.add(&key(8), 1, "ESTABLISHED", "a.exe", "", Classification::Unknown); // evicts id 0
         log.close_entry(&key(7));
         let e = log.entries().iter().find(|e| e.entry_id == 1).unwrap();
         assert!(!e.still_active, "newer entry for the reused key must still be closable");
@@ -317,9 +348,32 @@ mod tests {
     #[test]
     fn reclassify_updates_all_entries_for_ip() {
         let mut log = ConnectionLog::new();
-        log.add(&key(1), 1, "ESTABLISHED", "a.exe", Classification::Unknown);
-        log.add(&key(2), 1, "ESTABLISHED", "a.exe", Classification::Unknown);
+        log.add(&key(1), 1, "ESTABLISHED", "a.exe", "", Classification::Unknown);
+        log.add(&key(2), 1, "ESTABLISHED", "a.exe", "", Classification::Unknown);
         log.reclassify("1.2.3.4", Classification::Friend);
         assert!(log.entries().iter().all(|e| e.classification == Classification::Friend));
+    }
+
+    /// BATCH4 second audit #16: a later re-label keeps the verdict at the
+    /// time; an old log without it still loads (and so does one without paths).
+    #[test]
+    fn the_verdict_then_survives_reclassify_and_old_logs_load() {
+        let mut log = ConnectionLog::new();
+        log.add(&key(1), 1, "ESTABLISHED", "a.exe", r"C:\a\a.exe", Classification::Foe);
+        log.close_entry(&key(1));
+        log.add(&key(2), 1, "ESTABLISHED", "a.exe", "", Classification::Unknown);
+        log.reclassify("1.2.3.4", Classification::Unknown);
+        let e = &log.entries()[0];
+        assert_eq!((e.classification, e.cls_then, e.process_path.as_str()), (Classification::Unknown, Some(Classification::Foe), r"C:\a\a.exe"));
+        // A closed entry's "then" stays; the open one follows its own late verdict.
+        log.reclassify_latest(&key(1), Classification::Friend);
+        log.reclassify_latest(&key(2), Classification::Foe);
+        assert_eq!(log.entries()[0].cls_then, Some(Classification::Foe));
+        assert_eq!(log.entries()[1].cls_then, Some(Classification::Foe));
+        let p = std::env::temp_dir().join(format!("ts_connlog_old_{}.json", std::process::id()));
+        std::fs::write(&p, r#"[{"entry_id":0,"timestamp":1.0,"remote_addr":"1.2.3.4","remote_port":443,"local_addr":"10.0.0.2","local_port":1,"protocol":"TCP","pid":1,"process_name":"a.exe","state":"ESTABLISHED","classification":"Foe","duration":1.0,"geo":null,"still_active":false}]"#).unwrap();
+        let old = ConnectionLog::load(&p).expect("an old log loads");
+        let _ = std::fs::remove_file(&p);
+        assert_eq!((old.entries()[0].cls_then, old.entries()[0].process_path.as_str()), (None, ""));
     }
 }

@@ -140,6 +140,13 @@ pub fn sample(now: f64) {
     st.record(pid, &name, at);
 }
 
+/// Seconds since the last keyboard or mouse input anywhere on this PC
+/// (GetLastInputInfo; None when Windows won't say).
+pub fn idle_secs() -> Option<f64> {
+    let (now, last) = ffi::input_ticks()?;
+    Some(now.wrapping_sub(last) as f64 / 1000.0)
+}
+
 /// When the user last gave `pid` / `name` input (UNIX; None = not in the
 /// last 10 minutes, or the sampler isn't running).
 pub fn last_input(pid: u32, name: &str) -> Option<f64> {

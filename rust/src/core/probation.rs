@@ -15,6 +15,7 @@
 //! (`data/probation.json`, ≤ 100).
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -128,7 +129,8 @@ pub struct ProbationBook {
 impl ProbationBook {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join("probation.json");
-        let file = match fs::read_to_string(&path) {
+        // `read_store`: missing = fresh start; there but unreadable = moved aside.
+        let file = match crate::utils::fsx::read_store(&path).ok_or(()) {
             Ok(t) => match serde_json::from_str::<CardsFile>(&t) {
                 Ok(f) => f,
                 Err(_) => { crate::utils::fsx::quarantine(&path); CardsFile::default() }

@@ -87,6 +87,25 @@ pub struct AdapterInfo {
     pub if_type:  u32,
     pub gateways: Vec<String>,
     pub dns:      Vec<String>,
+    /// Interface numbers (IPv4, IPv6; 0 = that family is off), as the
+    /// neighbor table names them.
+    pub if_index:      u32,
+    pub ipv6_if_index: u32,
+}
+
+/// Interfaces that lead out through a router (up, with a default gateway):
+/// the user's real network(s). A neighbor seen only on another interface sits
+/// on a virtual switch (WSL, Hyper-V internal, Docker) and isn't a LAN device.
+/// None when the adapter list couldn't be read.
+pub fn lan_interfaces() -> Option<std::collections::HashSet<u32>> {
+    #[cfg(windows)]
+    {
+        let set: std::collections::HashSet<u32> = watcher::read_adapters().iter()
+            .flat_map(|a| [a.if_index, a.ipv6_if_index]).filter(|&i| i != 0).collect();
+        (!set.is_empty()).then_some(set)
+    }
+    #[cfg(not(windows))]
+    { None }
 }
 
 /// Everything the watcher saw at one moment.
@@ -344,7 +363,8 @@ pub struct NetPathJudge {
 impl NetPathJudge {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join("netpath.json");
-        let file = match fs::read_to_string(&path) {
+        // `read_store`: missing = fresh start; there but unreadable = moved aside.
+        let file = match crate::utils::fsx::read_store(&path).ok_or(()) {
             Ok(t) => match serde_json::from_str::<NetPathFile>(&t) {
                 Ok(f) => f,
                 Err(_) => { let _ = crate::utils::fsx::quarantine(&path); NetPathFile::default() }
@@ -414,9 +434,15 @@ impl NetPathJudge {
             let Some(mac) = neighbors.iter().find(|(ip, _)| normalize_ip(ip) == gw).map(|(_, m)| m.to_ascii_uppercase()) else { continue };
             match self.epoch.get(&gw).cloned() {
                 Some(pinned) if pinned != mac => {
-                    let also: Vec<String> = neighbors.iter()
-                        .filter(|(ip, m)| m.eq_ignore_ascii_case(&mac) && normalize_ip(ip) != gw)
-                        .map(|(ip, _)| ip.clone()).collect();
+                    // ARP poisoning is IPv4: one MAC answering for the router *and*
+                    // another IPv4 address. A dual-stack router answers for its own
+                    // IPv6 addresses too — that is normal, not a second identity.
+                    let v4 = |ip: &str| normalize_ip(ip).parse::<std::net::Ipv4Addr>().is_ok();
+                    let also: Vec<String> = if !v4(&gw) { Vec::new() } else {
+                        neighbors.iter()
+                            .filter(|(ip, m)| m.eq_ignore_ascii_case(&mac) && v4(ip) && normalize_ip(ip) != gw)
+                            .map(|(ip, _)| ip.clone()).collect()
+                    };
                     let known = self.file.networks.contains_key(&mac);
                     let (sev, why) = if !also.is_empty() {
                         (85, format!("the router's address ({}) is now answered by a device that also answers as {} \u{2014} the signature of ARP poisoning (someone placing themselves between you and the internet)", gw, list(&also, 3)))
@@ -606,9 +632,12 @@ mod ffi {
 
     // Offsets verified with a C probe (Windows SDK 10.0.26100, x64):
     // IP_ADAPTER_ADDRESSES_LH is 448 bytes; Next@8, FirstDnsServerAddress@48,
-    // FriendlyName@72, IfType@100, OperStatus@104, FirstGatewayAddress@208.
+    // FriendlyName@72, IfType@100, OperStatus@104, FirstGatewayAddress@208;
+    // IfIndex@4, Ipv6IfIndex@108 (same probe, re-run 2026-10-29).
     // IP_ADAPTER_DNS_SERVER_ADDRESS_XP / IP_ADAPTER_GATEWAY_ADDRESS_LH are 32
     // bytes: Next@8, Address (SOCKET_ADDRESS: lpSockaddr@0, iSockaddrLength@8)@16.
+    pub const AA_IF_INDEX: usize = 4;
+    pub const AA_IPV6_IF_INDEX: usize = 108;
     pub const AA_NEXT: usize = 8;
     pub const AA_FIRST_DNS: usize = 48;
     pub const AA_FRIENDLY_NAME: usize = 72;
@@ -798,7 +827,9 @@ mod watcher {
                     if !gateways.is_empty() {
                         let dns = walk_nodes(std::ptr::read_unaligned(p.add(AA_FIRST_DNS) as *const *const u8));
                         let name = wide_str(std::ptr::read_unaligned(p.add(AA_FRIENDLY_NAME) as *const *const u16));
-                        out.push(AdapterInfo { name, if_type, gateways, dns });
+                        let if_index = std::ptr::read_unaligned(p.add(AA_IF_INDEX) as *const u32);
+                        let ipv6_if_index = std::ptr::read_unaligned(p.add(AA_IPV6_IF_INDEX) as *const u32);
+                        out.push(AdapterInfo { name, if_type, gateways, dns, if_index, ipv6_if_index });
                     }
                 }
                 p = std::ptr::read_unaligned(p.add(AA_NEXT) as *const *const u8);
@@ -1019,7 +1050,7 @@ mod tests {
         Snapshot {
             hosts: Some(parse_hosts(STOCK)), proxy: ProxyState::default(), network_changed: changed,
             adapters: vec![AdapterInfo { name: "Ethernet".into(), if_type: 6, gateways: vec!["192.168.1.1".into()],
-                                         dns: dns.iter().map(|s| s.to_string()).collect() }],
+                                         dns: dns.iter().map(|s| s.to_string()).collect(), if_index: 7, ipv6_if_index: 7 }],
             ..Default::default()
         }
     }
@@ -1062,6 +1093,21 @@ mod tests {
         assert!(j.on_neighbors(&poisoned, 3.0).is_empty(), "once");
     }
 
+    /// A replaced dual-stack router answers for its own IPv6 addresses too:
+    /// that is a router change (70), never "ARP poisoning" (85).
+    #[test]
+    fn a_routers_own_ipv6_addresses_are_not_a_second_identity() {
+        let mut j = judge();
+        j.on_snapshot(&snap(&["192.168.1.1"], true), 0.0);
+        j.on_neighbors(&[("192.168.1.1".to_string(), "AA:AA:AA:00:00:01".to_string())], 1.0);
+        let new_router = vec![("192.168.1.1".to_string(), "DD:DD:DD:00:00:01".to_string()),
+                              ("fe80::1".to_string(), "DD:DD:DD:00:00:01".to_string()),
+                              ("2001:db8::1".to_string(), "DD:DD:DD:00:00:01".to_string())];
+        let f = j.on_neighbors(&new_router, 2.0);
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].what, f[0].severity), (NetPathWhat::Gateway, 70), "{}", f[0].summary);
+    }
+
     #[test]
     fn moving_to_another_network_with_the_same_router_address_is_not_spoofing() {
         let mut j = judge();
@@ -1082,7 +1128,8 @@ mod tests {
     fn vpn_and_placeholder_dns_are_ignored() {
         let mut j = judge();
         let mut s = snap(&["192.168.1.1", "fec0:0:0:ffff::1"], true);
-        s.adapters.push(AdapterInfo { name: "VPN".into(), if_type: 53, gateways: vec!["10.8.0.1".into()], dns: vec!["10.8.0.1".into()] });
+        s.adapters.push(AdapterInfo { name: "VPN".into(), if_type: 53, gateways: vec!["10.8.0.1".into()], dns: vec!["10.8.0.1".into()],
+                                      if_index: 9, ipv6_if_index: 0 });
         j.on_snapshot(&s, 0.0);
         assert_eq!(j.gateways.len(), 1, "the VPN adapter sets its own DNS");
         j.on_neighbors(&[("192.168.1.1".to_string(), "AA:AA:AA:00:00:01".to_string())], 1.0);
@@ -1130,6 +1177,8 @@ mod tests {
         let _ = watcher::read_proxy();
         let adapters = watcher::read_adapters();
         for a in &adapters { assert!(!a.gateways.is_empty()); }
+        // Every adapter with a router has an interface number (IPv4 or IPv6).
+        for a in &adapters { assert!(a.if_index != 0 || a.ipv6_if_index != 0, "{a:?}"); }
         let (dir, _) = watcher::hosts_dir();
         assert!(!dir.is_empty());
     }

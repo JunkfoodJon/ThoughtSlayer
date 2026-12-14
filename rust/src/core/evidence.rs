@@ -96,6 +96,12 @@ pub struct EvidenceInput {
     pub usual:          Option<String>,
     pub dns:            DnsFact,
     pub habit:          Habit,
+    /// How common the network is on this PC as a whole (rarity triage).
+    pub spread:         Option<crate::core::prevalence::Spread>,
+    /// The connection checks in on a clock (small, regular sends).
+    pub cadence:        Option<crate::core::beacon::Cadence>,
+    /// The server spoke first on this web port (traffic shape).
+    pub server_first:   Option<u16>,
     /// Short network label for text ("AS15169 Google", "NL").
     pub network:        String,
     pub download:       Option<DownloadFact>,
@@ -118,6 +124,9 @@ pub struct EvidenceInput {
     pub infra:          Option<crate::core::infra::Infra>,
     /// The network belongs to the program's own publisher (C4): its owner.
     pub affinity:       Option<String>,
+    /// What the publisher's other programs' history says about this network
+    /// (C4 learning, BATCH4 I-1): (publisher, fact).
+    pub publisher_net:  Option<(String, crate::core::prevalence::PubNet)>,
 }
 
 impl Default for EvidenceInput {
@@ -127,11 +136,11 @@ impl Default for EvidenceInput {
             local_peer: false, inbound: false, system_owned: false, udp: false, has_path: false,
             signed: false, sig_pending: false, signer: String::new(),
             class: PathClass::Unknown, standing: Standing::Unseen, established: false,
-            usual: None, dns: DnsFact::NotApplicable, habit: Habit::Untrained,
+            usual: None, dns: DnsFact::NotApplicable, habit: Habit::Untrained, spread: None, cadence: None, server_first: None,
             network: String::new(), download: None, download_pending: false,
             flagged: None, contested: None, age_secs: 0.0, extra: Vec::new(),
             intent: crate::core::intent::Intent::Unknown, program: String::new(), infra: None,
-            affinity: None,
+            affinity: None, publisher_net: None,
         }
     }
 }
@@ -182,12 +191,21 @@ pub fn class_weight(c: PathClass) -> i16 {
         PathClass::UserAppData | PathClass::ProgramData | PathClass::RootFolder | PathClass::OtherDrive => -5,
         PathClass::UserProfile => -10,
         PathClass::Network => -15,
-        PathClass::Temp | PathClass::Downloads => -20,
+        PathClass::Temp | PathClass::WindowsWritable | PathClass::Downloads => -20,
         PathClass::Unknown => 0,
     }
 }
 
 /// "just now" / "10 min ago" / "2 h ago" / "5 days ago".
+/// "an" before a detection name that sounds a vowel first (ANOMALY, INTEL,
+/// IOC-HASH, EXFIL, ASN-DROP), "a" otherwise (DGA, USB-RUN, BEACON).
+pub fn article(word: &str) -> &'static str {
+    match word.chars().next().map(|c| c.to_ascii_uppercase()) {
+        Some('A' | 'E' | 'I' | 'O') => "an",
+        _ => "a",
+    }
+}
+
 pub fn age_text(secs: f64) -> String {
     let s = secs.max(0.0);
     if s < 90.0 { "just now".into() }
@@ -265,6 +283,11 @@ pub fn assess(i: &EvidenceInput) -> Evidence {
                 push(0, "name lookup: still checking".into());
                 settled = false;
             }
+            // A program whose learned habits include this network (a browser
+            // using secure DNS, which Windows' DNS client never sees): stated,
+            // not counted — its habit is what explains it.
+            DnsFact::Unresolved if i.habit == Habit::KnownNetwork && !crate::core::tracker::is_script_host(&i.program) =>
+                push(0, "no name lookup seen for this address, but it is one of its usual networks (browsers using secure DNS look like this)".into()),
             DnsFact::Unresolved => push(-25, "no name lookup returned this address (dialled by raw address)".into()),
             DnsFact::NoTelemetry => push(0, "name lookups aren't visible (DNS telemetry unavailable)".into()),
             DnsFact::NotYetWatched => push(0, "its name lookup (if any) happened before ThoughtSlayer started watching".into()),
@@ -279,6 +302,18 @@ pub fn assess(i: &EvidenceInput) -> Evidence {
         Habit::NewNetwork => push(-10, format!("{} is new for this program", net)),
         Habit::Untrained => push(0, "still learning this program's habits".into()),
     }
+    // The PC-wide view, when the program's own habits don't explain it. A
+    // network nothing here has used sorts up; "common" is stated, never a
+    // bonus — common is not safe.
+    if i.habit != Habit::KnownNetwork {
+        use crate::core::prevalence::Spread;
+        match i.spread {
+            Some(Spread::New) => push(-10, format!("no program on this PC had used {} before (as far as ThoughtSlayer has seen)", net)),
+            Some(Spread::Common { programs, days }) => push(0, format!("{} is common on this PC ({} program{}, {} day{})",
+                net, programs, if programs == 1 { "" } else { "s" }, days, if days == 1 { "" } else { "s" })),
+            None => {}
+        }
+    }
 
     // Where the file came from.
     if i.download_pending {
@@ -290,7 +325,9 @@ pub fn assess(i: &EvidenceInput) -> Evidence {
         let w = match (fresh, i.signed && !i.sig_pending) {
             (true, false) => -20,
             (true, true) => -10,
-            (false, _) => -5,
+            // Months ago, and signed: history, stated — not a fact against it.
+            (false, true) => 0,
+            (false, false) => -5,
         };
         push(w, if when.is_empty() { format!("downloaded from {}", from) } else { format!("downloaded from {} {}", from, when) });
     }
@@ -299,6 +336,24 @@ pub fn assess(i: &EvidenceInput) -> Evidence {
     if let Some(org) = &i.affinity {
         if i.signed && !i.sig_pending {
             push(15, format!("{} runs this network \u{2014} the program's own publisher", org));
+        }
+    }
+
+    // The publisher's own history (C4 learning). Learned from what its
+    // programs do, so it never weighs *for* a connection (a hijacked signed
+    // program would teach itself); a network none of its programs used before
+    // weighs against only when it is a rented server or a VPN.
+    if i.affinity.is_none() && i.signed && !i.sig_pending {
+        use crate::core::{infra::Infra, prevalence::PubNet};
+        match &i.publisher_net {
+            Some((p, PubNet::Usual { days })) =>
+                push(0, format!("{}'s programs have used this network on {} days", p, days)),
+            Some((p, PubNet::NewToPublisher { nets, days })) => match i.infra {
+                Some(t @ (Infra::Hosting | Infra::Vpn)) =>
+                    push(-10, format!("none of {}'s programs used this network before ({} networks over {} days), and it is {}", p, nets, days, t.plain())),
+                _ => push(0, format!("a network none of {}'s programs used before", p)),
+            },
+            None => {}
         }
     }
 
@@ -336,7 +391,35 @@ pub fn assess(i: &EvidenceInput) -> Evidence {
         _ => {}
     }
 
-    if let Some(tag) = i.flagged { push(-40, format!("named in a {} detection", tag)); }
+    // A check-in on a clock. Chat, games and push services all keep one, so a
+    // signed program's is a stated fact; an unsigned one's is what implants do.
+    if let Some(c) = i.cadence {
+        let every = if c.every < 90.0 { format!("{} s", c.every.round() as u64) } else { format!("{} min", (c.every / 60.0).round() as u64) };
+        let what = format!("sends a small message (~{} bytes) every {}, like clockwork ({} times)", c.bytes, every, c.sends);
+        if i.has_path && !i.signed && !i.sig_pending { push(-15, format!("{} \u{2014} the way remote-control implants check in", what)); }
+        else { push(0, format!("{} \u{2014} a heartbeat, as chat and game apps keep", what)); }
+    }
+
+    // A script host runs whatever it is handed: its signature says who built
+    // it, not what it is doing now — so it never reads as routine, and a bare
+    // address is how download cradles reach their payload.
+    let script = crate::core::tracker::is_script_host(&i.program);
+    if script && !i.inbound {
+        if matches!(i.dns, DnsFact::Unresolved) && i.age_secs >= DNS_SETTLE_SECS {
+            push(-15, format!("{} runs whatever script it is handed, and dialled an address directly (how download cradles reach their payload)", prog));
+        } else {
+            push(0, format!("{} runs whatever script it is handed \u{2014} judged by what it does, not by its signature", prog));
+        }
+    }
+
+    // Traffic shape: web protocols are client-first.
+    if let Some(port) = i.server_first {
+        let what = if port == 443 { "HTTPS" } else { "HTTP" };
+        let text = format!("the server spoke first on port {} \u{2014} {} never does, so this is another protocol using the web's port", port, what);
+        push(if i.has_path && !i.signed && !i.sig_pending { -20 } else { -5 }, text);
+    }
+
+    if let Some(tag) = i.flagged { push(-40, format!("named in {} {} detection", article(tag), tag)); }
     for x in &i.extra { push(x.weight, x.text.clone()); }
 
     // ROUTINE: every fact explains it.
@@ -352,7 +435,18 @@ pub fn assess(i: &EvidenceInput) -> Evidence {
         && i.standing == Standing::Usual
         && destination_explained
         && !fresh_download
-        && i.flagged.is_none();
+        && i.server_first.is_none()
+        && i.flagged.is_none()
+        // "Every fact explains it" is literal: no fact on the list counts
+        // against it (an unsigned ServiceDll, a network new to this PC, a
+        // home address…). A signature is never enough on its own.
+        && f.iter().all(|x| x.weight >= 0)
+        && i.extra.iter().all(|x| x.weight >= 0)
+        // Implant-shaped behaviour is never routine, whoever signed the
+        // program: a check-in on a clock, a rented server, a script host.
+        && i.cadence.is_none()
+        && !matches!(i.infra, Some(crate::core::infra::Infra::Hosting))
+        && !script;
 
     finish(f, settled, routine)
 }
@@ -371,6 +465,18 @@ fn finish(mut f: Vec<Factor>, settled: bool, routine: bool) -> Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round 4: "named in an ANOMALY detection", "a DGA detection".
+    #[test]
+    fn the_article_follows_the_detection_name() {
+        for (w, a) in [("ANOMALY", "an"), ("INTEL", "an"), ("IOC-HASH", "an"), ("EXFIL", "an"), ("ASN-DROP", "an"),
+                       ("DGA", "a"), ("USB-RUN", "a"), ("BEACON", "a"), ("DNS-EXFIL", "a"), ("", "a")] {
+            assert_eq!(article(w), a, "{w}");
+        }
+        let mut i = good();
+        i.flagged = Some("ANOMALY");
+        assert!(assess(&i).factors.iter().any(|f| f.text == "named in an ANOMALY detection"));
+    }
 
     /// A fully explained connection: signed browser, installed, usual self,
     /// resolved its own name, usual network.
@@ -397,6 +503,54 @@ mod tests {
         assert!(!assess(&i).factors.iter().any(|f| f.text.contains("runs this network")));
     }
 
+    /// A heartbeat is stated for a signed program and weighed against an
+    /// unsigned one; another protocol on a web port is never ROUTINE.
+    #[test]
+    fn heartbeats_and_who_spoke_first() {
+        use crate::core::beacon::Cadence;
+        let base = assess(&good());
+        let mut i = good();
+        i.cadence = Some(Cadence { every: 30.0, sends: 12, bytes: 200 });
+        let e = assess(&i);
+        assert_eq!(e.score, base.score, "a signed program's heartbeat weighs nothing…");
+        assert!(base.routine && !e.routine, "…but implant-shaped behaviour is never ROUTINE, whoever signed it");
+        assert!(e.factors.iter().any(|f| f.weight == 0 && f.text.contains("every 30 s, like clockwork (12 times)")));
+        i.signed = false;
+        assert!(assess(&i).factors.iter().any(|f| f.weight == -15 && f.text.contains("remote-control implants")));
+        let mut j = good();
+        j.server_first = Some(443);
+        let e = assess(&j);
+        assert_eq!(e.score, (base.score - 5).max(-100));
+        assert!(!e.routine, "another protocol on 443 is not explained");
+        assert!(e.factors.iter().any(|f| f.text.starts_with("the server spoke first on port 443 \u{2014} HTTPS never does")));
+        j.signed = false;
+        assert!(assess(&j).factors.iter().any(|f| f.weight == -20));
+    }
+
+    /// Rarity sorts, it never trusts: "new here" costs a little, "common here"
+    /// is said with weight 0, and the program's own habits take precedence.
+    #[test]
+    fn how_common_a_network_is_here_sorts_but_never_trusts() {
+        use crate::core::prevalence::Spread;
+        let mut i = good();
+        i.habit = Habit::Untrained;
+        i.network = "AS64512 Example (NL)".into();
+        let base = assess(&i).score;
+        i.spread = Some(Spread::New);
+        let e = assess(&i);
+        assert_eq!(e.score, base - 10);
+        assert!(e.factors.iter().any(|f| f.text.starts_with("no program on this PC had used AS64512 Example (NL) before")));
+        i.spread = Some(Spread::Common { programs: 5, days: 12 });
+        let e = assess(&i);
+        assert_eq!(e.score, base, "common is not safe: no bonus");
+        assert!(e.factors.iter().any(|f| f.weight == 0 && f.text == "AS64512 Example (NL) is common on this PC (5 programs, 12 days)"));
+        // Its own habits already explain it: the PC-wide view adds nothing.
+        i.habit = Habit::KnownNetwork;
+        i.spread = Some(Spread::New);
+        assert!(!assess(&i).factors.iter().any(|f| f.text.contains("on this PC")));
+        assert_eq!(assess(&i).routine, assess(&{ let mut j = i.clone(); j.spread = None; j }).routine);
+    }
+
     #[test]
     fn network_kind_only_counts_against_unsigned_programs() {
         use crate::core::infra::Infra;
@@ -406,9 +560,10 @@ mod tests {
         // Signed: a rented server says nothing; a home connection is a small note.
         i.infra = Some(Infra::Hosting);
         assert_eq!(assess(&i).score, base);
+        assert!(!assess(&i).routine, "a rented server is never ROUTINE, signed or not");
         i.infra = Some(Infra::Home);
         assert_eq!(assess(&i).score, base - 5);
-        assert!(assess(&i).routine, "never breaks ROUTINE on its own");
+        assert!(!assess(&i).routine, "a fact against it: not every fact explains it");
         // Unsigned: both count.
         let mut u = good();
         u.program = "tool.exe".into();
@@ -463,6 +618,36 @@ mod tests {
     }
 
     #[test]
+    fn a_stated_fact_keeps_routine() {
+        // A weight-0 statement ("this is the Windows service DNS Client")
+        // explains, it doesn't count against.
+        let mut i = good();
+        i.extra.push(Factor { weight: 0, text: "this is the Windows service DNS Client".into() });
+        assert!(assess(&i).routine);
+    }
+
+    #[test]
+    fn a_publishers_learned_networks_never_vouch_and_a_new_rented_server_counts_against() {
+        use crate::core::{infra::Infra, prevalence::PubNet};
+        let mut i = good();
+        i.signer = "Vendor Inc.".into();
+        i.publisher_net = Some(("Vendor Inc.".into(), PubNet::Usual { days: 12 }));
+        let e = assess(&i);
+        assert!(e.routine, "usual is a statement, weight 0");
+        assert!(e.factors.iter().any(|f| f.weight == 0 && f.text.contains("used this network on 12 days")));
+        i.publisher_net = Some(("Vendor Inc.".into(), PubNet::NewToPublisher { nets: 9, days: 30 }));
+        i.infra = Some(Infra::Cloud);
+        assert!(assess(&i).factors.iter().any(|f| f.weight == 0 && f.text.contains("none of Vendor Inc.'s programs")));
+        i.infra = Some(Infra::Hosting);
+        let e = assess(&i);
+        assert!(!e.routine, "a signed program on a rented server its publisher never used");
+        assert!(e.factors.iter().any(|f| f.weight == -10 && f.text.contains("rented")), "{:?}", e.factors);
+        // The name-match affinity speaks instead when it applies.
+        i.affinity = Some("Vendor Inc.".into());
+        assert!(!assess(&i).factors.iter().any(|f| f.text.contains("none of Vendor")));
+    }
+
+    #[test]
     fn each_missing_fact_blocks_routine() {
         let cases: Vec<(&str, Box<dyn Fn(&mut EvidenceInput)>)> = vec![
             ("unsigned", Box::new(|i| i.signed = false)),
@@ -472,6 +657,7 @@ mod tests {
             ("impostor", Box::new(|i| i.standing = Standing::Impostor)),
             ("never observed", Box::new(|i| i.standing = Standing::Unseen)),
             ("raw address", Box::new(|i| { i.dns = DnsFact::Unresolved; i.habit = Habit::NewNetwork; })),
+            ("a caller's fact against it", Box::new(|i| i.extra.push(Factor { weight: -35, text: "unsigned ServiceDll".into() }))),
             ("other resolver + new network", Box::new(|i| { i.dns = DnsFact::OtherResolved("x.exe".into()); i.habit = Habit::NewNetwork; })),
             ("fresh download", Box::new(|i| i.download = Some(DownloadFact { host: "x.io".into(), age_secs: Some(600.0) }))),
             ("download unknown yet", Box::new(|i| i.download_pending = true)),
@@ -496,7 +682,13 @@ mod tests {
         i.age_secs = 60.0;
         let e = assess(&i);
         assert!(e.routine, "its usual network explains it");
-        assert!(e.factors.iter().any(|f| f.weight == -25), "the raw-address fact is still shown");
+        assert!(e.factors.iter().any(|f| f.weight == 0 && f.text.contains("usual networks")), "the missing lookup is still stated");
+        // A script host gets no such pass: a bare address counts, and it is never ROUTINE.
+        let mut s = i.clone();
+        s.program = "powershell.exe".into();
+        s.download = None;
+        let e = assess(&s);
+        assert!(!e.routine && e.factors.iter().any(|f| f.weight == -25) && e.factors.iter().any(|f| f.weight == -15), "{:?}", e.factors);
         i.download = Some(DownloadFact { host: "dl.google.com".into(), age_secs: Some(FRESH_DOWNLOAD_SECS * 3.0) });
         assert!(assess(&i).routine, "a download from months ago is history, not news");
     }

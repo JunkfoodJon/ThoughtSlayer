@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,8 +18,8 @@ use crate::utils::net::{ipv4_from_raw, ipv6_from_raw, normalize_ip, port_from_ra
 
 // ── Constants ──────────────────────────────────────────────────────
 
-const BASE_INTERVAL_MS: u64 = 500;
-const BURST_INTERVAL_MS: u64 = 200;
+pub const BASE_INTERVAL_MS: u64 = 500;
+pub const BURST_INTERVAL_MS: u64 = 200;
 const BURST_DURATION: Duration = Duration::from_secs(5);
 
 // TCP table class: TCP_TABLE_OWNER_PID_ALL = 5
@@ -190,6 +190,8 @@ pub struct Sniffer {
     running:  Arc<AtomicBool>,
     handle:   Option<JoinHandle<()>>,
     is_burst: Arc<AtomicBool>,
+    /// When the connection table was last read (UNIX milliseconds; 0 = not yet).
+    last_poll: Arc<AtomicU64>,
 }
 
 impl Sniffer {
@@ -198,12 +200,14 @@ impl Sniffer {
         let (tx, rx) = mpsc::channel();
         let running = Arc::new(AtomicBool::new(true));
         let is_burst = Arc::new(AtomicBool::new(false));
+        let last_poll = Arc::new(AtomicU64::new(0));
 
         let run_flag = running.clone();
         let burst_flag = is_burst.clone();
+        let poll_mark = last_poll.clone();
 
         let handle = thread::spawn(move || {
-            Self::poll_loop(tx, run_flag, burst_flag);
+            Self::poll_loop(tx, run_flag, burst_flag, poll_mark);
         });
 
         Self {
@@ -211,7 +215,13 @@ impl Sniffer {
             running,
             handle: Some(handle),
             is_burst,
+            last_poll,
         }
+    }
+
+    /// When the connection table was last read (UNIX seconds), if it has been.
+    pub fn last_poll(&self) -> Option<f64> {
+        match self.last_poll.load(Ordering::Relaxed) { 0 => None, ms => Some(ms as f64 / 1000.0) }
     }
 
     /// Drain all pending diffs from the channel.
@@ -243,6 +253,7 @@ impl Sniffer {
         tx: Sender<SnifferDiff>,
         running: Arc<AtomicBool>,
         is_burst: Arc<AtomicBool>,
+        last_poll: Arc<AtomicU64>,
     ) {
         let mut connections: HashMap<ConnectionKey, SnifferConnection> = HashMap::new();
         let mut burst_until = Instant::now();
@@ -321,7 +332,7 @@ impl Sniffer {
 
             // Closed connections
             let removed: Vec<_> = current_keys.difference(&snap_keys).cloned().collect();
-            let closed: Vec<ConnectionKey> = removed.clone();
+            let mut closed: Vec<ConnectionKey> = removed.clone();
             for k in &removed {
                 connections.remove(k);
             }
@@ -329,10 +340,21 @@ impl Sniffer {
             // State changes
             let continuing: Vec<_> = current_keys.intersection(&snap_keys).cloned().collect();
             let mut updated = Vec::new();
+            // Keys another process owns now (a shared UDP port whose owner
+            // exited, a port reused inside one poll). The old row ends in this
+            // diff and the new one starts in the next: the row used to stay
+            // under the program that was gone.
+            let mut reowned: Vec<SnifferConnection> = Vec::new();
             for k in &continuing {
                 if let (Some(existing), Some(incoming)) =
                     (connections.get_mut(k), snapshot.get(k))
                 {
+                    if existing.pid != incoming.pid {
+                        *existing = incoming.clone();
+                        closed.push(k.clone());
+                        reowned.push(incoming.clone());
+                        continue;
+                    }
                     existing.last_seen = now_epoch;
                     if existing.state != incoming.state {
                         existing.state = incoming.state.clone();
@@ -356,12 +378,22 @@ impl Sniffer {
                 if tx.send(diff).is_err() {
                     break; // receiver dropped
                 }
+                // After the close above (the app handles a diff's new rows
+                // before its closed ones, so they can't share one).
+                if !reowned.is_empty() {
+                    let again = SnifferDiff { new: reowned, closed: Vec::new(), updated: Vec::new(), listeners: None };
+                    if tx.send(again).is_err() {
+                        break;
+                    }
+                }
                 // Something changed: show it now, not at the next heartbeat.
                 crate::utils::wake::wake();
             }
 
             let in_burst = Instant::now() < burst_until;
             is_burst.store(in_burst, Ordering::Relaxed);
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+            last_poll.store(ms, Ordering::Relaxed);
 
             let interval = if in_burst {
                 BURST_INTERVAL_MS
@@ -422,6 +454,7 @@ impl Sniffer {
                     local_port,
                     remote_addr: remote_addr.to_string(),
                     remote_port,
+                    owner: 0,
                 };
 
                 let sc = SnifferConnection {
@@ -433,7 +466,7 @@ impl Sniffer {
                     inbound: listening.contains(&(local_port, row.owning_pid)),
                 };
 
-                result.insert(key, sc);
+                keep_lowest_pid(&mut result, key, sc);
             }
         }
 
@@ -489,6 +522,7 @@ impl Sniffer {
                     local_port,
                     remote_addr: remote_str,
                     remote_port,
+                    owner: 0,
                 };
 
                 let sc = SnifferConnection {
@@ -500,7 +534,7 @@ impl Sniffer {
                     inbound: listening.contains(&(local_port, row.owning_pid)),
                 };
 
-                result.insert(key, sc);
+                keep_lowest_pid(&mut result, key, sc);
             }
         }
 
@@ -537,6 +571,7 @@ impl Sniffer {
                     local_port,
                     remote_addr: String::new(),
                     remote_port: 0,
+                    owner: row.owning_pid,
                 };
                 let sc = SnifferConnection {
                     key: key.clone(),
@@ -546,7 +581,7 @@ impl Sniffer {
                     last_seen: now,
                     inbound: false,
                 };
-                result.insert(key, sc);
+                keep_lowest_pid(&mut result, key, sc);
             }
         }
         Some(result)
@@ -581,6 +616,7 @@ impl Sniffer {
                     local_port,
                     remote_addr: String::new(),
                     remote_port: 0,
+                    owner: row.owning_pid,
                 };
                 let sc = SnifferConnection {
                     key: key.clone(),
@@ -590,7 +626,7 @@ impl Sniffer {
                     last_seen:  now,
                     inbound: false,
                 };
-                result.insert(key, sc);
+                keep_lowest_pid(&mut result, key, sc);
             }
         }
         Some(result)
@@ -603,6 +639,7 @@ impl Sniffer {
         _tx: Sender<SnifferDiff>,
         running: Arc<AtomicBool>,
         _is_burst: Arc<AtomicBool>,
+        _last_poll: Arc<AtomicU64>,
     ) {
         log::warn!("Sniffer: connection monitoring requires Windows");
         while running.load(Ordering::SeqCst) {
@@ -617,9 +654,77 @@ impl Drop for Sniffer {
     }
 }
 
+/// If the table lists one key twice, keep one row, for the lowest process id:
+/// a fixed choice, so it doesn't hop between owners from one poll to the next
+/// (see `reowned`). UDP keys carry their owner, so each program holding a
+/// shared port has its own row.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn keep_lowest_pid(map: &mut HashMap<ConnectionKey, SnifferConnection>, key: ConnectionKey, sc: SnifferConnection) {
+    match map.get(&key) {
+        Some(old) if old.pid <= sc.pid => {}
+        _ => { map.insert(key, sc); }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shared_udp_port_has_one_fixed_owner() {
+        let key = ConnectionKey { protocol: "UDP".into(), local_addr: "0.0.0.0".into(), local_port: 5353,
+                                  remote_addr: String::new(), remote_port: 0, owner: 0 };
+        let conn = |pid: u32| SnifferConnection { key: key.clone(), pid, state: "UDP".into(), first_seen: 1.0, last_seen: 1.0, inbound: false };
+        // Whatever order the table lists them in, the same owner is kept.
+        for order in [[4100u32, 1800, 9200], [9200, 4100, 1800], [1800, 9200, 4100]] {
+            let mut m = HashMap::new();
+            for pid in order { keep_lowest_pid(&mut m, key.clone(), conn(pid)); }
+            assert_eq!(m[&key].pid, 1800, "{order:?}");
+        }
+        // That owner gone: the next lowest takes the row.
+        let mut m = HashMap::new();
+        for pid in [9200u32, 4100] { keep_lowest_pid(&mut m, key.clone(), conn(pid)); }
+        assert_eq!(m[&key].pid, 4100);
+    }
+
+    #[test]
+    fn programs_sharing_a_udp_port_each_get_a_row() {
+        let key = |pid: u32| ConnectionKey { protocol: "UDP".into(), local_addr: "0.0.0.0".into(), local_port: 5353,
+                                             remote_addr: String::new(), remote_port: 0, owner: pid };
+        let mut m = HashMap::new();
+        for pid in [4100u32, 1800, 9200] {
+            let sc = SnifferConnection { key: key(pid), pid, state: "UDP".into(), first_seen: 1.0, last_seen: 1.0, inbound: false };
+            keep_lowest_pid(&mut m, key(pid), sc);
+        }
+        assert_eq!(m.len(), 3);
+        assert_eq!(ConnectionKey::owner_for("UDP", 7), 7);
+        assert_eq!(ConnectionKey::owner_for("TCP", 7), 0);
+    }
+
+    /// Live: two programs holding one UDP port are two rows.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn live_shared_udp_port() {
+        let port = std::net::UdpSocket::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+        let script = format!("import socket,time; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); \
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('0.0.0.0', {port})); time.sleep(8)");
+        let child = || std::process::Command::new("python").args(["-I", "-c", &script]).spawn().unwrap();
+        let (mut a, mut b) = (child(), child());
+        std::thread::sleep(Duration::from_secs(2));
+        let sniffer = Sniffer::new();
+        std::thread::sleep(Duration::from_secs(3));
+        let mut pids: Vec<u32> = sniffer.drain().into_iter().flat_map(|d| d.new)
+            .filter(|c| c.key.protocol == "UDP" && c.key.local_port == port).map(|c| c.pid).collect();
+        pids.sort();
+        pids.dedup();
+        let _ = a.kill();
+        let _ = b.kill();
+        let _ = a.wait();
+        let _ = b.wait();
+        println!("port {port}: rows for pids {pids:?}");
+        assert_eq!(pids.len(), 2, "one row per program");
+    }
 
     #[test]
     fn accepted_sockets_are_inbound_ephemeral_ones_are_not() {

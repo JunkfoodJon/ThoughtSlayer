@@ -26,13 +26,16 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::{Local, TimeZone, Timelike};
+use chrono::{Datelike, Local, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
 
 use crate::core::process_resolver::is_placeholder_name;
 
 /// Observations before a process's profile is considered trained.
 const MIN_OBS: u32 = 15;
+/// Different days a program must have been seen on before an hour it never
+/// uses counts against it (see `off_hours`).
+const OFF_HOURS_MIN_DAYS: u32 = 7;
 /// Minimum seconds between throttled autosaves.
 const SAVE_THROTTLE_SECS: f64 = 15.0;
 /// Composite score at/above which a connection is reported.
@@ -73,6 +76,10 @@ struct BehaviorProfile {
     hour_hist: [u32; 24],
     total_obs: u32,
     learned:   bool,
+    /// Distinct local days this program was seen on, and the last of them
+    /// (days since the common era). "Off-hours" needs a week of them.
+    days:      u32,
+    last_day:  i32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -85,6 +92,12 @@ struct ProfileRaw {
     hour_hist: Vec<u32>,
     #[serde(default)]
     total_obs: u32,
+    /// Absent in files written before 2026-11-16: such a profile starts its
+    /// week of days from now (off-hours stays silent for it until then).
+    #[serde(default)]
+    days:      u32,
+    #[serde(default)]
+    last_day:  i32,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -116,12 +129,14 @@ impl BehaviorAnalyzer {
     /// `asn_str` (GeoIP form, e.g. `"AS15169 Google LLC"`) in country
     /// `country_code`. Returns an `AnomalyReport` only when a *trained* process
     /// crosses the alert threshold; `None` while learning or for normal traffic.
+    /// `unattended`: no keyboard or mouse input for a while (see `off_hours`).
     pub fn observe(
         &mut self,
         process: &str,
         asn_str: &str,
         country_code: &str,
         now: f64,
+        unattended: bool,
     ) -> Option<AnomalyReport> {
         if is_placeholder_name(process) {
             return None;
@@ -134,7 +149,7 @@ impl BehaviorAnalyzer {
         // Score against the CURRENT profile (before adopting this connection),
         // so genuinely-new dimensions register.
         let report = if p.learned {
-            let (score, reasons) = score_connection(p, asn, country_code, hour);
+            let (score, reasons) = score_connection(p, asn, country_code, hour, unattended);
             if score >= ALERT_THRESHOLD && !reasons.is_empty() {
                 Some(AnomalyReport { score, reasons })
             } else {
@@ -152,6 +167,8 @@ impl BehaviorAnalyzer {
             p.countries.insert(country_code.to_string());
         }
         p.hour_hist[hour] = p.hour_hist[hour].saturating_add(1);
+        let day = day_of(now);
+        if day != p.last_day { p.days = p.days.saturating_add(1); p.last_day = day; }
         p.total_obs = p.total_obs.saturating_add(1);
         if p.total_obs > MIN_OBS {
             p.learned = true;
@@ -166,11 +183,11 @@ impl BehaviorAnalyzer {
     /// detector flags an upload minutes after connect) need the answer as it
     /// was at connect time, before `observe` folds the destination in.
     /// None while the process is still learning.
-    pub fn novelty(&self, process: &str, asn_str: &str, country_code: &str, now: f64) -> Option<Novelty> {
+    pub fn novelty(&self, process: &str, asn_str: &str, country_code: &str, now: f64, unattended: bool) -> Option<Novelty> {
         if is_placeholder_name(process) { return None; }
         let p = self.profiles.get(&process.to_lowercase())?;
         if !p.learned { return None; }
-        let (_, reasons) = score_connection(p, parse_as_number(asn_str), country_code, hour_of(now));
+        let (_, reasons) = score_connection(p, parse_as_number(asn_str), country_code, hour_of(now), unattended);
         Some(Novelty {
             new_destination: reasons.iter().any(|r| *r == "new-ASN" || *r == "new-country"),
             off_hours: reasons.contains(&"off-hours"),
@@ -187,7 +204,10 @@ impl BehaviorAnalyzer {
     fn load(&mut self) {
         let text = match fs::read_to_string(&self.path) {
             Ok(t) => t,
-            Err(_) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            // There, but unreadable as text (saved in another encoding, say):
+            // set it aside, or the next save would replace it with an empty one.
+            Err(_) => { let _ = crate::utils::fsx::quarantine(&self.path); return; }
         };
         let file: BehaviorFile = match serde_json::from_str(&text) {
             Ok(f) => f,
@@ -204,8 +224,13 @@ impl BehaviorAnalyzer {
             let mut p = BehaviorProfile {
                 asns: raw.asns.into_iter().collect(),
                 countries: raw.countries.into_iter().collect(),
-                total_obs: raw.total_obs.max(MIN_OBS + 1),
-                learned: true, // a persisted profile is already trained
+                // As trained as it was when saved. (Every saved profile used to
+                // load as trained, so a program seen once alerted on its next
+                // new network after any restart.)
+                total_obs: raw.total_obs,
+                learned: raw.total_obs > MIN_OBS,
+                days: raw.days,
+                last_day: raw.last_day,
                 ..Default::default()
             };
             for (i, &v) in raw.hour_hist.iter().take(24).enumerate() {
@@ -253,6 +278,8 @@ impl BehaviorAnalyzer {
                         countries,
                         hour_hist: v.hour_hist.to_vec(),
                         total_obs: v.total_obs,
+                        days: v.days,
+                        last_day: v.last_day,
                     },
                 )
             })
@@ -276,6 +303,36 @@ fn hour_of(now: f64) -> usize {
         .unwrap_or(0)
 }
 
+/// Local day number for a unix timestamp (days since the common era), to
+/// count the distinct days a program was seen on.
+fn day_of(now: f64) -> i32 {
+    Local
+        .timestamp_opt(now as i64, 0)
+        .single()
+        .map(|dt| dt.num_days_from_ce())
+        .unwrap_or(0)
+}
+
+/// Is `hour` an unusual hour for this program, in a way worth weighing?
+///
+/// All three must hold (2026-11-16; it used to be "any hour with no history",
+/// which made a program you only use in the evening alarming the first
+/// morning you opened it):
+/// - **a week of evidence**: seen on at least `OFF_HOURS_MIN_DAYS` different
+///   days. Sixteen connections in one sitting say nothing about a rhythm;
+/// - **nowhere near its usual hours**: no activity in this hour or the hour
+///   either side (which also absorbs daylight-saving shifts). Because each
+///   connection is adopted, a session that runs on past its usual time
+///   carries its own hours forward and never becomes "off-hours";
+/// - **nobody at the keyboard**: when you are using the PC, a program running
+///   at a new time is you changing your routine, not the program changing
+///   its own. Without input, something else started it.
+fn off_hours(p: &BehaviorProfile, hour: usize, unattended: bool) -> bool {
+    if !unattended || p.days < OFF_HOURS_MIN_DAYS { return false; }
+    let h = hour.min(23);
+    [(h + 23) % 24, h, (h + 1) % 24].iter().all(|&k| p.hour_hist[k] == 0)
+}
+
 /// Extract the leading AS number from a GeoIP ASN string like
 /// `"AS15169 Google LLC"`. Mirrors `threat_intel::parse_as_number` intentionally
 /// (kept local to avoid coupling the modules).
@@ -293,6 +350,7 @@ fn score_connection(
     asn: Option<u32>,
     country: &str,
     hour: usize,
+    unattended: bool,
 ) -> (u8, Vec<&'static str>) {
     let mut total: u16 = 0;
     let mut reasons: Vec<&'static str> = Vec::new();
@@ -313,8 +371,7 @@ fn score_connection(
 
     // Off-hours — active in an hour the process has never been active in. Only
     // meaningful once the profile has genuine activity spread (it is trained).
-    let active_hours = p.hour_hist.iter().filter(|&&c| c > 0).count();
-    if active_hours > 0 && p.hour_hist[hour.min(23)] == 0 {
+    if off_hours(p, hour, unattended) {
         total += W_OFF_HOURS;
         reasons.push("off-hours");
     }
@@ -337,7 +394,7 @@ mod tests {
 
     fn trained_profile() -> BehaviorProfile {
         // Active hours 9 and 10 only; talks to AS100 in US.
-        let mut p = BehaviorProfile { learned: true, total_obs: 40, ..Default::default() };
+        let mut p = BehaviorProfile { learned: true, total_obs: 40, days: 10, ..Default::default() };
         p.asns.insert(100);
         p.countries.insert("US".to_string());
         p.hour_hist[9] = 20;
@@ -358,7 +415,7 @@ mod tests {
     fn single_new_asn_in_normal_hours_does_not_alert() {
         let p = trained_profile();
         // New ASN, known country, known active hour (9) -> 40 < threshold.
-        let (score, reasons) = score_connection(&p, Some(999), "US", 9);
+        let (score, reasons) = score_connection(&p, Some(999), "US", 9, true);
         assert_eq!(reasons, vec!["new-ASN"]);
         assert!(score < ALERT_THRESHOLD, "one new ASN alone must not alert (got {score})");
     }
@@ -367,16 +424,49 @@ mod tests {
     fn new_asn_at_off_hour_alerts() {
         let p = trained_profile();
         // New ASN (40) + off-hours (25) at 3am = 65 >= 50.
-        let (score, reasons) = score_connection(&p, Some(999), "US", 3);
+        let (score, reasons) = score_connection(&p, Some(999), "US", 3, true);
         assert!(score >= ALERT_THRESHOLD, "new ASN at an off-hour should alert (got {score})");
         assert!(reasons.contains(&"new-ASN") && reasons.contains(&"off-hours"));
+    }
+
+    #[test]
+    fn off_hours_needs_a_week_a_distant_hour_and_an_empty_chair() {
+        let p = trained_profile(); // active 9 and 10, seen on 10 days
+        // 3 a.m., nobody at the keyboard: off-hours.
+        assert!(off_hours(&p, 3, true));
+        // You are at the PC: a new time of day is your own doing.
+        assert!(!off_hours(&p, 3, false));
+        let (score, reasons) = score_connection(&p, Some(999), "US", 3, false);
+        assert!(score < ALERT_THRESHOLD && !reasons.contains(&"off-hours"), "attended: one new network alone stays quiet");
+        // The hour either side of its usual hours is not unusual.
+        assert!(!off_hours(&p, 8, true) && !off_hours(&p, 11, true));
+        assert!(off_hours(&p, 12, true));
+        // Midnight wraps: active at 23, so 0 is next door.
+        let mut late = trained_profile();
+        late.hour_hist = [0; 24];
+        late.hour_hist[23] = 30;
+        assert!(!off_hours(&late, 0, true) && off_hours(&late, 2, true));
+        // Less than a week of days: no rhythm to break yet.
+        let mut young = trained_profile();
+        young.days = 6;
+        assert!(!off_hours(&young, 3, true));
+    }
+
+    #[test]
+    fn a_profile_counts_the_days_it_was_seen_on() {
+        let mut a = analyzer("days");
+        let t = 1_700_000_000.0_f64;
+        for d in 0..3 {
+            for _ in 0..4 { a.observe("app.exe", "AS100 Corp", "US", t + d as f64 * 86_400.0, false); }
+        }
+        assert_eq!(a.profiles["app.exe"].days, 3);
     }
 
     #[test]
     fn new_asn_and_new_country_alerts() {
         let p = trained_profile();
         // New ASN (40) + new country (35) during a known hour = 75.
-        let (score, reasons) = score_connection(&p, Some(999), "SC", 9);
+        let (score, reasons) = score_connection(&p, Some(999), "SC", 9, true);
         assert!(score >= ALERT_THRESHOLD);
         assert!(reasons.contains(&"new-country"));
     }
@@ -384,7 +474,7 @@ mod tests {
     #[test]
     fn all_known_scores_clean() {
         let p = trained_profile();
-        let (score, reasons) = score_connection(&p, Some(100), "US", 10);
+        let (score, reasons) = score_connection(&p, Some(100), "US", 10, true);
         assert_eq!(score, 0);
         assert!(reasons.is_empty());
     }
@@ -396,37 +486,37 @@ mod tests {
         let t = 1_000_000.0_f64;
         // Train on AS100/US past the learning threshold; no alerts while learning.
         for _ in 0..(MIN_OBS + 4) {
-            assert!(a.observe("svchost.exe", "AS100 Microsoft", "US", t).is_none());
+            assert!(a.observe("svchost.exe", "AS100 Microsoft", "US", t, true).is_none());
         }
         // Known destination stays quiet.
-        assert!(a.observe("svchost.exe", "AS100 Microsoft", "US", t).is_none());
+        assert!(a.observe("svchost.exe", "AS100 Microsoft", "US", t, true).is_none());
         // A brand-new ASN *and* new country at the same hour = 75 -> alert once.
-        let r = a.observe("svchost.exe", "AS64512 EvilVPS", "SC", t);
+        let r = a.observe("svchost.exe", "AS64512 EvilVPS", "SC", t, true);
         assert!(r.is_some(), "novel ASN+country on a trained process must alert");
         let r = r.unwrap();
         assert!(r.score >= ALERT_THRESHOLD);
         assert!(r.reasons.contains(&"new-ASN"));
         // Adopted -> no re-alert for the same destination.
-        assert!(a.observe("svchost.exe", "AS64512 EvilVPS", "SC", t).is_none());
+        assert!(a.observe("svchost.exe", "AS64512 EvilVPS", "SC", t, true).is_none());
     }
 
     #[test]
     fn novelty_is_read_only_and_needs_training() {
         let mut a = analyzer("novelty");
         let t = 1_000_000.0_f64;
-        assert!(a.novelty("app.exe", "AS100 Corp", "US", t).is_none(), "untrained");
-        for _ in 0..(MIN_OBS + 2) { a.observe("app.exe", "AS100 Corp", "US", t); }
-        assert_eq!(a.novelty("app.exe", "AS100 Corp", "US", t), Some(Novelty::default()));
-        let n = a.novelty("App.exe", "AS777 New", "US", t).unwrap();
+        assert!(a.novelty("app.exe", "AS100 Corp", "US", t, true).is_none(), "untrained");
+        for _ in 0..(MIN_OBS + 2) { a.observe("app.exe", "AS100 Corp", "US", t, true); }
+        assert_eq!(a.novelty("app.exe", "AS100 Corp", "US", t, true), Some(Novelty::default()));
+        let n = a.novelty("App.exe", "AS777 New", "US", t, true).unwrap();
         assert!(n.new_destination && !n.off_hours);
         // Asking did not adopt it.
-        assert!(a.novelty("app.exe", "AS777 New", "US", t).unwrap().new_destination);
+        assert!(a.novelty("app.exe", "AS777 New", "US", t, true).unwrap().new_destination);
     }
 
     #[test]
     fn empty_process_ignored() {
         let mut a = analyzer("empty");
-        assert!(a.observe("", "AS1 x", "US", 1.0).is_none());
+        assert!(a.observe("", "AS1 x", "US", 1.0, true).is_none());
         assert_eq!(a.profile_count(), 0);
     }
 
@@ -438,9 +528,9 @@ mod tests {
             for i in 0..(MIN_OBS + 5) {
                 // Every connection novel — a real trained process would alert.
                 let asn = format!("AS{} Net", 100 + i);
-                assert!(a.observe(name, &asn, "SC", t).is_none(), "{name} must never alert");
+                assert!(a.observe(name, &asn, "SC", t, true).is_none(), "{name} must never alert");
             }
-            assert!(a.novelty(name, "AS9 x", "RU", t).is_none());
+            assert!(a.novelty(name, "AS9 x", "RU", t, true).is_none());
         }
         assert_eq!(a.profile_count(), 0);
     }
@@ -457,7 +547,7 @@ mod tests {
         }}"#).unwrap();
         let mut a = BehaviorAnalyzer::new(&dir);
         assert_eq!(a.profile_count(), 1, "only the real program survives");
-        assert!(a.novelty("app.exe", "AS100 Corp", "US", 1_000_000.0).is_some(), "real profile kept, trained");
+        assert!(a.novelty("app.exe", "AS100 Corp", "US", 1_000_000.0, true).is_some(), "real profile kept, trained");
         a.save_if_dirty(1_000.0);
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("<exited>") && !text.contains("pid:4242") && text.contains("app.exe"));
@@ -472,7 +562,7 @@ mod tests {
         {
             let mut a = BehaviorAnalyzer::new(&dir);
             for _ in 0..(MIN_OBS + 2) {
-                a.observe("app.exe", "AS100 Corp", "US", 1_000_000.0);
+                a.observe("app.exe", "AS100 Corp", "US", 1_000_000.0, true);
             }
             a.flush();
         }
@@ -480,7 +570,7 @@ mod tests {
         // but a novel ASN+country still fires.
         let mut a2 = BehaviorAnalyzer::new(&dir);
         assert_eq!(a2.profile_count(), 1);
-        assert!(a2.observe("app.exe", "AS100 Corp", "US", 1_000_000.0).is_none());
-        assert!(a2.observe("app.exe", "AS777 Bad", "RU", 1_000_000.0).is_some());
+        assert!(a2.observe("app.exe", "AS100 Corp", "US", 1_000_000.0, true).is_none());
+        assert!(a2.observe("app.exe", "AS777 Bad", "RU", 1_000_000.0, true).is_some());
     }
 }

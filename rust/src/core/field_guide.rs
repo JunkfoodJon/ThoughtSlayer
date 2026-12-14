@@ -451,11 +451,11 @@ pub static ENTRIES: &[GuideEntry] = &[
         id: "anomaly", term: "ANOMALY", name: "Out-of-character destination or hour",
         category: Category::Detection, concern: Concern::Low,
         plain: "A program reached a network or country it never uses, or was active at an hour it never is.",
-        means: "ThoughtSlayer learns each program's usual destinations and working hours. One new network alone stays quiet; a new network plus a new country, or activity at 3 a.m., is reported.",
+        means: "ThoughtSlayer learns each program's usual destinations and working hours. One new network alone stays quiet; a new network plus a new country is reported, and so is a new network at an hour the program never runs while nobody is at the keyboard.",
         innocent: "Travel, VPNs, new cloud regions, and scheduled night-time updates.",
         todo: "Glance at the destination. If the program is familiar and the country makes sense, it's likely fine.",
         actions: &[Act::Inspect], places: &[Place::Alerts], related: &["asn", "geo", "learning"],
-        technical: "T1071. Score: new network 40 + new country 35 + off-hours 25; reports at 50+. Learns for 15 connections. data/behavior_baselines.json.",
+        technical: "T1071. Score: new network 40 + new country 35 + off-hours 25; reports at 50+. Learns for 15 connections. Off-hours counts only after the program was seen on 7 different days, with no activity in that hour or the hour either side, and no keyboard or mouse input for 10 minutes. data/behavior_baselines.json.",
         aliases: &["new-asn", "new-country", "off-hours", "ueba"], ..BLANK
     },
     GuideEntry {
@@ -566,8 +566,30 @@ pub static ENTRIES: &[GuideEntry] = &[
         innocent: "Guests, new gadgets, and phones that change their hardware address for privacy (shown as \"randomized MAC\").",
         todo: "If you don't recognise it, check your router's device list. Mark it trusted in DEVICES once you know it.",
         actions: &[Act::TrustDevice], places: &[Place::Devices, Place::Alerts], related: &["local-network"],
-        technical: "T1046. Passive ARP/NDP neighbour table; data/lan_devices.json.",
+        technical: "T1046. Passive ARP/NDP neighbour table; data/lan_devices.json. Only neighbours on an adapter with a router count: a WSL / Hyper-V internal / Docker switch isn't your network (its VMs get a new address on every restart).",
         aliases: &["new lan device", "device", "mac"], ..BLANK
+    },
+    GuideEntry {
+        id: "ghost-thread", term: "GHOST-THREAD", name: "Hidden code inside a program went online",
+        category: Category::Detection, concern: Concern::High,
+        plain: "A connection was made by code that isn't part of any program file on disk: it was written into the program's memory while it ran.",
+        means: "Every normal thread starts in a loaded program file (the .exe or one of its DLLs). Code injected into a running program \u{2014} the way Cobalt Strike, Sliver and many loaders hide inside rundll32, explorer or a browser \u{2014} starts in plain memory instead. ThoughtSlayer checks where the thread that made each connection started; a start outside every file is that hidden code reaching out. On this kind of PC no normal program does it: measured, browsers, chat and .NET apps all start their threads in files.",
+        innocent: "Customization tools that inject into programs on purpose (Windhawk is recognised and named as itself, not alarmed on); some anti-cheat and security products; debuggers.",
+        todo: "If no such tool explains it: freeze the program (it keeps the evidence in memory), disconnect from the internet, and scan. The program itself may be genuine \u{2014} it is the code inside it that isn't.",
+        actions: &[Act::Inspect, Act::EndProcess, Act::ScanFile], places: &[Place::Alerts, Place::Incidents], related: &["masquerade", "sideload", "impostor"],
+        technical: "T1055 (Process Injection). Winsock-AFD ETW events 1018 AfdConnectWithAddress / 1021 AfdConnectExWithAddress (event-ID filtered, so Windows generates nothing else) are logged in the calling thread's context. For a public address the callback reads that thread's Win32 start address (NtQueryInformationThread) and the memory there (VirtualQueryEx): MEM_IMAGE is normal; MEM_PRIVATE / MEM_MAPPED executable memory fires, 85. A 4 KB executable stub of a known injector's shape in a process with its module loaded (Windhawk) is named and kept as evidence only. Once per program per session. Winsock-AFD is accepted without Administrator (measured), so your own programs are checked either way; Windows' own and other accounts' programs can only be read as Administrator.",
+        aliases: &["process injection", "injected code", "shellcode", "reflective dll", "cobalt strike", "ghost thread", "hollowing"], ..BLANK
+    },
+    GuideEntry {
+        id: "away", term: "AWAY", name: "What went online while nobody was at the keyboard",
+        category: Category::Detection, concern: Concern::Low,
+        plain: "After 10 minutes with no keyboard or mouse input, ThoughtSlayer notes every program that goes online, and sums it up in one line when you're back.",
+        means: "Most programs that go online on their own are updaters, sync and chat \u{2014} that's an INFO line naming them. Malware likes to work when nobody is watching, so a program that is unsigned, reaches a network new to it or to this PC, or sends a lot while the PC is unattended is named in a WARN line. Watching a film or playing with a game pad is also \"no keyboard or mouse\", so the line says exactly that, not that you were away.",
+        innocent: "Updates, cloud sync, backups and chat apps; a game or browser tab refreshing while you watch something.",
+        todo: "Look at any program named under \"worth a look\". If you don't know it, inspect its connections in MONITOR and freeze it while you check.",
+        actions: &[Act::Inspect], places: &[Place::Alerts], related: &["anomaly", "exfil", "unknown"],
+        technical: "GetLastInputInfo (system-wide keyboard / mouse), checked every 10 s. A quiet period starts at the last input once 10 min have passed. Outgoing connections opened during it are noted per program (\u{2264} 64 programs, 3 networks each). Worth a look: a settled unsigned verdict; a network new to its habits (not browsers); a network no program on this PC had used; \u{2265} 50 MB sent by its connections opened in the period. Nothing is said if nothing went online.",
+        aliases: &["while you were away", "idle", "unattended", "locked", "away"], ..BLANK
     },
     GuideEntry {
         id: "kernel", term: "KERNEL", name: "Stopped at the source",
@@ -684,7 +706,7 @@ pub static ENTRIES: &[GuideEntry] = &[
         todo: "If you didn't just import passwords or run a backup: freeze the program, disconnect from the internet, then from a clean device change your email password first, then banking and everything else; sign out of all sessions where the site offers it.",
         actions: &[Act::EndProcess, Act::CheckLocation, Act::ScanFile, Act::Inspect],
         places: &[Place::Alerts, Place::Incidents], related: &["browser-debug", "web-service", "downloaded"],
-        technical: "T1555.003 (Credentials from Web Browsers); also T1539. Kernel-File ETW (its own session; Create events filtered in the callback on the raw UTF-16 name, no allocation for non-matches): Chromium Local State / Login Data / Cookies / Web Data under \\User Data\\ (Opera Software), Gecko logins.json / key4.db / cookies.sqlite under \\Profiles\\. Allowed: the browser whose <vendor>\\<product> folder holds the profile, signed known browsers (imports), signed helpers from the same vendor folder, Windows Search, Defender, a few backup tools, your rules. Others: 60 signed, 85 unsigned / user-writable folder / fresh download / unverifiable, 90 impostor; +5 key together with what it unlocks; +10 also online. Grouped over 3 s, once per program + browser per session. Needs Administrator.",
+        technical: "T1555.003 (Credentials from Web Browsers); also T1539. Kernel-File ETW (its own session; Create events filtered in the callback on the raw UTF-16 name, no allocation for non-matches): Chromium Local State / Login Data / Cookies / Web Data under \\User Data\\ (Opera Software), Gecko logins.json / key4.db / cookies.sqlite under \\Profiles\\. A look at a file's details only (GetFileAttributes: FILE_OPEN + FILE_OPEN_REPARSE_POINT, share all) is not a read and isn't counted. An opener that exits before it can be read is named from its Kernel-Process start event. Allowed: the browser whose <vendor>\\<product> folder holds the profile, signed known browsers (imports), signed helpers from the same vendor folder, Windows Search, Defender, a few backup tools, your rules. Others: 60 signed, 85 unsigned / user-writable folder / fresh download / unverifiable, 90 impostor; +5 key together with what it unlocks; +10 also online. Grouped over 3 s, once per program + browser per session. Needs Administrator.",
         aliases: &["password stealer", "infostealer", "cookie theft", "login data", "credential theft", "stealer"], ..BLANK
     },
     GuideEntry {
@@ -770,6 +792,30 @@ pub static ENTRIES: &[GuideEntry] = &[
         aliases: &["clipboard hijack", "crypto clipper", "wallet swap", "clipboard", "address swap"], ..BLANK
     },
     GuideEntry {
+        id: "paste-trap", term: "PASTE-TRAP", name: "A web page put a command on your clipboard",
+        category: Category::Detection, concern: Concern::Critical,
+        plain: "Your browser put a command on the clipboard that would fetch or unscramble code and run it.",
+        means: "Fake \"prove you are human\" and \"fix this error\" pages copy a command for you and ask you to paste it into the Run box, a terminal or the address bar. Nothing is on your computer yet; pasting it is what installs the malware.",
+        innocent: "A software site's own install command that you copied on purpose, from a site you trust.",
+        todo: "Don't paste it. Clear the clipboard and close the page. If you already pasted it, run a full antivirus scan and change your passwords from another device.",
+        actions: &[Act::ScanFile, Act::CheckLocation, Act::Inspect],
+        places: &[Place::Alerts, Place::Incidents], related: &["downloaded", "clipper"],
+        technical: "T1204.004 (Malicious Copy and Paste). Judged when a browser writes the clipboard: the line starts with a program that runs things, and it fetches or decodes code and runs it. The text is checked and dropped; it is never saved or logged.",
+        aliases: &["clickfix", "filefix", "fake captcha", "paste attack"], ..BLANK
+    },
+    GuideEntry {
+        id: "muzzled", term: "MUZZLED", name: "Security software is cut off from the network",
+        category: Category::Detection, concern: Concern::Critical,
+        plain: "A Windows filter stops a security program (or ThoughtSlayer) from connecting out. It keeps running and looks healthy, but it can't report or update.",
+        means: "Attackers who already have Administrator rights use tools such as EDRSilencer to add such filters: nothing is stopped or uninstalled, so nothing looks wrong, while the alarms never leave this PC.",
+        innocent: "A firewall rule you or your IT department made on purpose, for example to keep a product from uploading samples.",
+        todo: "If you didn't make it, treat this PC as taken over: disconnect it, scan it from outside Windows and change passwords from another device. The filter's name and who added it are in the alert. A Windows Firewall rule can be removed in Windows Defender Firewall with Advanced Security (Outbound Rules); another filter needs an administrator tool (netsh wfp show filters names it).",
+        actions: &[],
+        places: &[Place::Alerts, Place::Incidents], related: &["elevated", "block"],
+        technical: "T1562.004 (Impair Defenses). Every two minutes, with Administrator rights, ThoughtSlayer reads the Windows Filtering Platform's filters and names enabled block filters on the connect layers whose application condition is a known security product or this app. Its own filters are left out, as is Windows Service Hardening limiting a service's own account. A block that names no program (by account, address or port only) is not seen. Read-only: nothing is added or removed.",
+        aliases: &["edrsilencer", "edr silencer", "silenced antivirus", "blocked defender", "wfp filter"], ..BLANK
+    },
+    GuideEntry {
         id: "remote-control", term: "REMOTE-CONTROL", name: "Someone can see and use this computer",
         category: Category::Detection, concern: Concern::Critical,
         plain: "A remote-control program (AnyDesk, TeamViewer, Quick Assist\u{2026}) is sending this computer's screen to someone, and you haven't told ThoughtSlayer that you started it.",
@@ -784,13 +830,13 @@ pub static ENTRIES: &[GuideEntry] = &[
     GuideEntry {
         id: "web-service", term: "WEB-SERVICE", name: "Program using a service thieves use",
         category: Category::Detection, concern: Concern::Medium,
-        plain: "A program that isn't a browser or the service's own app looked up a service that stolen data is often sent through: a Telegram bot, a Discord webhook, a paste site, a file drop or a tunnel.",
+        plain: "A program that isn't a browser or the service's own app looked up a service that stolen data is often sent through: a Telegram bot, a Discord webhook, a paste site, a file drop, a tunnel or a public blockchain node.",
         means: "Password and cookie stealers rarely run their own servers \u{2014} they post what they take to a Telegram bot or a Discord webhook, fetch their next stage from a paste site, or phone home through a free tunnel. Those services are ordinary for their own apps and your browser; for an unknown program they are a classic tell. Unsigned programs raise an alert; signed ones are only noted.",
-        innocent: "Chat bots and game tools you installed on purpose, developer scripts, and apps that post to Discord.",
+        innocent: "Chat bots and game tools you installed on purpose, developer scripts (including crypto projects talking to a blockchain node), and apps that post to Discord.",
         todo: "If you don't recognise the program, freeze it and check where its file came from. If you do, it's likely fine.",
         actions: &[Act::EndProcess, Act::CheckLocation, Act::ScanFile, Act::Inspect],
         places: &[Place::Alerts, Place::Incidents], related: &["downloaded", "exfil", "dns"],
-        technical: "T1567 (Exfiltration Over Web Service); also T1102, T1572. Matched from DNS-Client ETW (which process looked up which name) against ~27 service suffixes, each with its own apps; browsers are always owners. Unsigned non-owners alert (Telegram bot 70, tunnels 65, webhooks/file drops 60, paste 55, dynamic DNS 50, raw code 45; +15 unsigned, +10 fresh download). Once per program + service per session. Lookups made before a program's signature is known wait for it.",
+        technical: "T1567 (Exfiltration Over Web Service); also T1102, T1572. Matched from DNS-Client ETW (which process looked up which name) against ~40 service suffixes, each with its own apps; browsers are always owners. Unsigned non-owners alert (Telegram bot 70, tunnels 65, webhooks/file drops 60, paste 55, dynamic DNS 50, raw code 45; +15 unsigned, +10 fresh download). Once per program + service per session. Lookups made before a program's signature is known wait for it.",
         aliases: &["telegram bot", "discord webhook", "pastebin", "ngrok", "tunnel", "web service"], ..BLANK
     },
     GuideEntry {
@@ -811,11 +857,11 @@ pub static ENTRIES: &[GuideEntry] = &[
         id: "freeze", term: "FREEZE / THAW", name: "Pause a program and cut it off",
         category: Category::Defense,
         plain: "FREEZE pauses a program and cuts it off from the network; THAW undoes both. Nothing is lost.",
-        means: "Ending a program is final \u{2014} unsaved work and the evidence in its memory go with it. Freezing stops it just as surely but can be undone: the program is paused where it stands, and a firewall rule blocks all of its traffic in and out. It thaws by itself after the time you pick (10 minutes, 30 minutes, 2 hours, or when you say), so a forgotten freeze can't lock you out of something you need. If you quit ThoughtSlayer while something is frozen, it asks what to do.",
+        means: "Ending a program is final \u{2014} unsaved work and the evidence in its memory go with it. Freezing stops it just as surely but can be undone: the program is paused where it stands, and a block stops all of its traffic in and out. It thaws by itself after the time you pick (10 minutes, 30 minutes, 2 hours, or when you say), so a forgotten freeze can't lock you out of something you need. If you quit ThoughtSlayer while something is frozen, it asks what to do.",
         todo: "Freeze anything you don't recognise while you look into it. Thaw it if it turns out fine; end it if it doesn't.",
         actions: &[Act::EndProcess, Act::Inspect], places: &[Place::Monitor],
         related: &["deception", "block"],
-        technical: "NtSuspendProcess / NtResumeProcess (ntdll, looked up at run time) + two netsh rules scoped with program=<path> (ThoughtSlayer_jail_\u{2026}_in/_out). Protected Windows programs, PID \u{2264} 4 and ThoughtSlayer itself are refused; a PID is only thawed if it is still the same process (start time). The jail needs Administrator; suspending your own programs doesn't. data/frozen.json.",
+        technical: "NtSuspendProcess / NtResumeProcess (ntdll, looked up at run time) + two filtering-platform blocks scoped to the program's file (ThoughtSlayer_jail_\u{2026}_in/_out). Protected Windows programs, PID \u{2264} 4 and ThoughtSlayer itself are refused; a PID is only thawed if it is still the same process (start time). The jail needs Administrator; suspending your own programs doesn't. data/frozen.json.",
         aliases: &["freeze", "thaw", "suspend", "network jail", "frozen"], ..BLANK
     },
     GuideEntry {
@@ -850,7 +896,7 @@ pub static ENTRIES: &[GuideEntry] = &[
     GuideEntry {
         id: "block", term: "BLOCK IP", name: "Block an address",
         category: Category::Defense,
-        plain: "Adds a Windows Firewall rule so nothing on this computer can talk to that address (or, for Zero-Trust, only that one program can't).",
+        plain: "Stops everything on this computer talking to that address (or, for Zero-Trust, only that one program). Your own blocks stay until you lift them; the ones ThoughtSlayer makes by itself end when it closes.",
         means: "Fully reversible: ALERTS \u{2192} FIREWALL lists every rule ThoughtSlayer made, with unblock buttons. Needs Administrator.",
         actions: &[Act::BlockIp, Act::Unblock], places: &[Place::Alerts], related: &["kick", "elevated"],
         aliases: &["block", "unblock", "firewall"], ..BLANK
@@ -943,7 +989,7 @@ pub static ENTRIES: &[GuideEntry] = &[
         id: "asn", term: "ORG / ASN", name: "Who runs the network",
         category: Category::Network,
         plain: "The organisation that operates the network an address belongs to \u{2014} for example AS15169 Google LLC.",
-        means: "It tells you whose network it is, not necessarily who you're talking to: one cloud provider hosts thousands of customers. The small tag in front is the network's kind \u{2014} CDN, CLOUD (a big platform's own data centre), VPS (a server anyone can rent), HOME, MOBILE, EDU or VPN \u{2014} a best guess from the owner's name, made offline.",
+        means: "It tells you whose network it is, not necessarily who you're talking to: one cloud provider hosts thousands of customers. The small tag in front is the network's kind \u{2014} CDN, CLOUD (a big platform's own data centre), HOSTING (a server anyone can rent), HOME, MOBILE, EDU or VPN \u{2014} a best guess from the owner's name, made offline.",
         technical: "Tags: a table of well-known AS numbers first, then words in the owner's name. Only an unsigned program is marked down for a rented server (\u{2212}10) or a home connection (\u{2212}20); browsers, calls, games and peer-to-peer apps get a neutral note.",
         places: &[Place::Monitor, Place::Map], related: &["asn-drop", "anomaly"],
         aliases: &["asn", "org", "autonomous system"], ..BLANK
@@ -959,7 +1005,7 @@ pub static ENTRIES: &[GuideEntry] = &[
         id: "process", term: "PROCESS / PID", name: "Running program",
         category: Category::Network,
         plain: "A running program. The PID is its temporary ID number.",
-        means: "\"<exited>\" means the program ended \u{2014} or couldn't be opened \u{2014} before ThoughtSlayer read its name (common without Administrator). \"PID:1234\" means it was opened but its file path couldn't be read. \"System Idle\" (PID 0) holds recently closed connections; \"System\" (PID 4) is Windows itself.",
+        means: "\"<exited>\" means the program ended before ThoughtSlayer read its name. \"PID:1234\" means it is running but Windows wouldn't say which file it is (common without Administrator). \"System Idle\" (PID 0) holds recently closed connections; \"System\" (PID 4) is Windows itself.",
         places: &[Place::Monitor], related: &["signed", "elevated"],
         aliases: &["pid", "program", "<exited>", "system idle"], ..BLANK
     },
@@ -1384,10 +1430,13 @@ pub fn signal_entry_id(kind: SignalKind) -> &'static str {
         SignalKind::RemoteControl     => "remote-control",
         SignalKind::BrowserSecrets    => "browser-secrets",
         SignalKind::ClipboardSwap     => "clipper",
+        SignalKind::PasteTrap         => "paste-trap",
+        SignalKind::Muzzled           => "muzzled",
         SignalKind::CaptureUpload     => "listening",
         SignalKind::PersistNet        => "persist-net",
         SignalKind::RemovableRun      => "usb-run",
         SignalKind::ArchiveStaging    => "staging",
+        SignalKind::GhostThread       => "ghost-thread",
     }
 }
 
@@ -1551,7 +1600,8 @@ pub fn for_message(message: &str) -> Option<&'static GuideEntry> {
         ("roads-out", "roads-out"), ("web-service", "web-service"), ("browser-debug", "browser-debug"),
         ("remote-control", "remote-control"), ("browser-secrets", "browser-secrets"), ("clipper", "clipper"),
         ("listening", "listening"), ("persist+net", "persist-net"),
-        ("usb-run", "usb-run"), ("staging:", "staging"),
+        ("usb-run", "usb-run"), ("staging:", "staging"), ("away:", "away"), ("ghost-thread", "ghost-thread"),
+        ("muzzled", "muzzled"),
     ];
     for (p, id) in LEADING {
         if starts(p) { return get(id); }
@@ -1669,7 +1719,7 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    const ALL_KINDS: [SignalKind; 37] = [
+    const ALL_KINDS: [SignalKind; 40] = [
         SignalKind::IntelHit, SignalKind::AsnDrop, SignalKind::Masquerade, SignalKind::SpawnChain,
         SignalKind::HoneypotFlag, SignalKind::Beaconing, SignalKind::BaselineDeviation,
         SignalKind::BehaviorAnomaly, SignalKind::ScanDetected, SignalKind::LateralMovement,
@@ -1682,7 +1732,7 @@ mod tests {
         SignalKind::WebServiceAbuse, SignalKind::BrowserDebug, SignalKind::SideloadEgress,
         SignalKind::RemoteControl, SignalKind::BrowserSecrets, SignalKind::ClipboardSwap,
         SignalKind::CaptureUpload, SignalKind::PersistNet, SignalKind::RemovableRun,
-        SignalKind::ArchiveStaging,
+        SignalKind::ArchiveStaging, SignalKind::GhostThread, SignalKind::PasteTrap, SignalKind::Muzzled,
     ];
 
     #[test]

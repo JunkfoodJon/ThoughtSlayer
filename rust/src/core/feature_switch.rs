@@ -50,7 +50,9 @@ impl Start {
 /// What a switch was set to before it was turned off (for an exact undo).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Prior {
-    Service { name: String, start: Start, running: bool },
+    /// `dependents`: services that depended on it and were running — `net
+    /// stop /y` stops them too, so undo starts them again.
+    Service { name: String, start: Start, running: bool, #[serde(default)] dependents: Vec<String> },
     /// The value before (None = it wasn't set).
     RemoteDesktop { deny: Option<u32> },
 }
@@ -126,6 +128,22 @@ pub fn parse_running(sc_query: &str) -> Option<bool> {
     Some(matches!(code, 2 | 4))
 }
 
+/// `sc enumdepend <name>` → the dependents that are running, in the order
+/// they must be started again (Windows lists them in reverse start order).
+pub fn parse_running_dependents(sc_enumdepend: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut name: Option<String> = None;
+    for l in sc_enumdepend.lines() {
+        let t = l.trim_start();
+        if let Some(n) = t.strip_prefix("SERVICE_NAME:") { name = Some(n.trim().to_string()); }
+        else if t.starts_with("STATE") {
+            if let (Some(n), Some(true)) = (name.take(), parse_running(t)) { out.push(n); }
+        }
+    }
+    out.reverse();
+    out
+}
+
 /// `reg query <key> /v <name>` → the DWORD value.
 pub fn parse_reg_dword(reg_query: &str, name: &str) -> Option<u32> {
     let line = reg_query.lines().find(|l| {
@@ -155,9 +173,10 @@ fn off_cmds(s: &Switch, running: bool) -> Vec<Cmd> {
 
 fn restore_cmds(p: &Prior) -> Vec<Cmd> {
     match p {
-        Prior::Service { name, start, running } => {
+        Prior::Service { name, start, running, dependents } => {
             let mut v: Vec<Cmd> = vec![("sc", vec!["config".into(), name.clone(), "start=".into(), start.sc_arg().into()])];
             if *running { v.push(("sc", vec!["start".into(), name.clone()])); }
+            for d in dependents { v.push(("sc", vec!["start".into(), d.clone()])); }
             v
         }
         Prior::RemoteDesktop { deny: Some(d) } => vec![("reg", vec!["add".into(), TS_KEY.into(), "/v".into(),
@@ -186,8 +205,15 @@ fn read_prior(s: &Switch) -> Result<Option<Prior>, String> {
                 return if qc.contains("1060") { Ok(None) } else { Err(format!("couldn't read {}: {}", name, qc)) };
             }
             let start = parse_start(&qc).ok_or_else(|| format!("couldn't read {}'s start type", name))?;
-            let (_, q) = run(&("sc", vec!["query".into(), name.clone()]));
-            Ok(Some(Prior::Service { name: name.clone(), start, running: parse_running(&q).unwrap_or(false) }))
+            let running = service_running(name);
+            let dependents = if running {
+                // A big buffer (sc's default is small); a failed listing stops
+                // the switch rather than leaving an undo that forgets them.
+                let (ok, out) = run(&("sc", vec!["enumdepend".into(), name.clone(), "65536".into()]));
+                if !ok { return Err(format!("couldn't list what depends on {}: {}", name, out)); }
+                parse_running_dependents(&out)
+            } else { Vec::new() };
+            Ok(Some(Prior::Service { name: name.clone(), start, running, dependents }))
         }
         Switch::RemoteDesktop => {
             let (_, q) = run(&("reg", vec!["query".into(), TS_KEY.into(), "/v".into(), "fDenyTSConnections".into()]));
@@ -196,30 +222,38 @@ fn read_prior(s: &Switch) -> Result<Option<Prior>, String> {
     }
 }
 
+fn service_running(name: &str) -> bool {
+    parse_running(&run(&("sc", vec!["query".into(), name.to_string()])).1).unwrap_or(false)
+}
+
 /// Switch a feature off. Returns the prior settings (for undo) and a note;
 /// on any failure, what was already switched is put back and `ok` is false.
+///
+/// Every part's prior state is read *before* anything changes: stopping one
+/// service with `net stop /y` also stops services that depend on it (SSDP →
+/// UPnP), and a later part read afterwards would look as if it had been off.
+/// Whether to stop a part is decided from its state at that moment.
 pub fn turn_off(f: &Feature) -> (bool, Vec<Prior>, String) {
-    let mut priors: Vec<Prior> = Vec::new();
+    let mut parts: Vec<(&Switch, Prior)> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     for s in &f.switches {
-        let prior = match read_prior(s) {
-            Ok(Some(p)) => p,
-            Ok(None) => {
-                if let Switch::Service { display, .. } = s { skipped.push(display.clone()); }
-                continue;
-            }
-            Err(e) => { let _ = restore(&priors); return (false, Vec::new(), e); }
-        };
-        let running = matches!(prior, Prior::Service { running: true, .. });
+        match read_prior(s) {
+            Ok(Some(p)) => parts.push((s, p)),
+            Ok(None) => if let Switch::Service { display, .. } = s { skipped.push(display.clone()); },
+            Err(e) => return (false, Vec::new(), e),
+        }
+    }
+    let mut priors: Vec<Prior> = Vec::new();
+    for (s, prior) in parts {
+        let running = match s { Switch::Service { name, .. } => service_running(name), Switch::RemoteDesktop => false };
+        priors.push(prior);
         for c in off_cmds(s, running) {
             let (ok, out) = run(&c);
             if !ok {
-                priors.push(prior);
                 let _ = restore(&priors);
                 return (false, Vec::new(), format!("{} {} failed: {} \u{2014} everything was put back", c.0, c.1.join(" "), out));
             }
         }
-        priors.push(prior);
     }
     if priors.is_empty() {
         return (false, Vec::new(), "none of its parts is installed on this PC \u{2014} nothing to turn off".into());
@@ -229,16 +263,24 @@ pub fn turn_off(f: &Feature) -> (bool, Vec<Prior>, String) {
     (true, priors, note)
 }
 
+/// The commands that put `priors` back, in a safe order: every start type
+/// and setting first, then every start — a dependent can't start while it
+/// (or what it needs) is still Disabled.
+fn restore_plan(priors: &[Prior]) -> Vec<Cmd> {
+    let all: Vec<Cmd> = priors.iter().flat_map(restore_cmds).collect();
+    let is_start = |c: &Cmd| c.0 == "sc" && c.1.first().map_or(false, |a| a == "start");
+    let (starts, settings): (Vec<Cmd>, Vec<Cmd>) = all.into_iter().partition(|c| is_start(c));
+    settings.into_iter().chain(starts).collect()
+}
+
 /// Put back exactly what `turn_off` found.
 pub fn restore(priors: &[Prior]) -> (bool, String) {
     let mut failed = Vec::new();
-    for p in priors {
-        for c in restore_cmds(p) {
-            let (ok, out) = run(&c);
-            // Starting a service that is already running is fine (1056).
-            if !ok && !(c.1.first().map_or(false, |a| a == "start") && out.contains("1056")) {
-                failed.push(format!("{} {}: {}", c.0, c.1.join(" "), out));
-            }
+    for c in restore_plan(priors) {
+        let (ok, out) = run(&c);
+        // Starting a service that is already running is fine (1056).
+        if !ok && !(c.1.first().map_or(false, |a| a == "start") && out.contains("1056")) {
+            failed.push(format!("{} {}: {}", c.0, c.1.join(" "), out));
         }
     }
     if failed.is_empty() { (true, "previous settings restored".into()) } else { (false, failed.join("; ")) }
@@ -309,6 +351,9 @@ mod tests {
         assert_eq!(parse_start("garbage"), None);
         assert_eq!(parse_running("        STATE              : 4  RUNNING \r\n"), Some(true));
         assert_eq!(parse_running("        STATE              : 1  STOPPED \r\n"), Some(false));
+        let dep = "[SC] EnumDependentServices: entriesread = 3\r\n\r\nSERVICE_NAME: b\r\nDISPLAY_NAME: B\r\n        STATE              : 4  RUNNING \r\n\r\nSERVICE_NAME: com.docker.service\r\n        STATE              : 1  STOPPED \r\n\r\nSERVICE_NAME: a\r\n        STATE              : 4  RUNNING \r\n";
+        assert_eq!(parse_running_dependents(dep), vec!["a".to_string(), "b".into()], "running ones only, in start order");
+        assert!(parse_running_dependents("[SC] EnumDependentServices: entriesread = 0").is_empty());
         let reg = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\r\n    fDenyTSConnections    REG_DWORD    0x1\r\n";
         assert_eq!(parse_reg_dword(reg, "fDenyTSConnections"), Some(1));
         assert_eq!(parse_reg_dword("    fDenyTSConnections    REG_DWORD    0x0", "fdenytsconnections"), Some(0));
@@ -344,14 +389,28 @@ mod tests {
         assert_eq!(off[0], ("sc", vec!["config".into(), "SSDPSRV".into(), "start=".into(), "disabled".into()]));
         assert_eq!(off[1].0, "net", "stops dependents too");
         assert_eq!(off_cmds(&s, false).len(), 1, "not running: nothing to stop");
-        let back = restore_cmds(&Prior::Service { name: "SSDPSRV".into(), start: Start::DelayedAuto, running: true });
+        let back = restore_cmds(&Prior::Service { name: "SSDPSRV".into(), start: Start::DelayedAuto, running: true, dependents: vec!["upnphost".into()] });
         assert_eq!(back[0].1, vec!["config".to_string(), "SSDPSRV".into(), "start=".into(), "delayed-auto".into()]);
         assert_eq!(back[1].1, vec!["start".to_string(), "SSDPSRV".into()]);
-        assert_eq!(restore_cmds(&Prior::Service { name: "x".into(), start: Start::Demand, running: false }).len(), 1);
+        assert_eq!(back[2].1, vec!["start".to_string(), "upnphost".into()], "what net stop /y stopped comes back");
+        assert_eq!(restore_cmds(&Prior::Service { name: "x".into(), start: Start::Demand, running: false, dependents: vec![] }).len(), 1);
+        // An undo saved before dependents were recorded still loads.
+        let old: Prior = serde_json::from_str(r#"{"Service":{"name":"x","start":"Auto","running":true}}"#).unwrap();
+        assert_eq!(old, Prior::Service { name: "x".into(), start: Start::Auto, running: true, dependents: vec![] });
         let rdp = off_cmds(&Switch::RemoteDesktop, false);
         assert!(rdp[0].1.contains(&"fDenyTSConnections".to_string()) && rdp[0].1.contains(&"1".to_string()));
         assert!(restore_cmds(&Prior::RemoteDesktop { deny: Some(0) })[0].1.contains(&"0".to_string()));
         assert_eq!(restore_cmds(&Prior::RemoteDesktop { deny: None })[0].1[0], "delete", "it wasn't set: unset it again");
+        // Discovery: SSDP's stop took UPnP with it. Undo sets every start type
+        // first, then starts — UPnP can't start while it is still Disabled.
+        let plan = restore_plan(&[
+            Prior::Service { name: "SSDPSRV".into(), start: Start::Demand, running: true, dependents: vec!["upnphost".into()] },
+            Prior::Service { name: "upnphost".into(), start: Start::Demand, running: true, dependents: vec![] },
+        ]);
+        let first_start = plan.iter().position(|c| c.1[0] == "start").unwrap();
+        assert!(plan[..first_start].iter().all(|c| c.1[0] == "config"), "{plan:?}");
+        assert_eq!(plan[first_start].1[1], "SSDPSRV", "what it depends on starts first");
+        assert!(plan[first_start..].iter().all(|c| c.1[0] == "start"));
         // Never anything that deletes a service or touches another key.
         for c in off.iter().chain(back.iter()) { assert!(!c.1.iter().any(|a| a == "delete")); }
     }

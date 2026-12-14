@@ -80,10 +80,12 @@ if (-not $Makensis) { throw "NSIS 3 (makensis.exe) not found: install it from ns
 $stageRoot = Join-Path $out "stage"
 $stage = Join-Path $stageRoot "ThoughtSlayer"
 if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
-New-Item -ItemType Directory -Force (Join-Path $stage "data\ne_cache"), (Join-Path $stage "licenses\egui-fonts") | Out-Null
+New-Item -ItemType Directory -Force (Join-Path $stage "data\ne_cache"), (Join-Path $stage "licenses\egui-fonts"), (Join-Path $stage "licenses\fonts") | Out-Null
 Copy-Item $exe (Join-Path $stage "thoughtslayer.exe")
 foreach ($d in "README.md", "LICENSE", "PRIVACY.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md") { Copy-Item (Join-Path $repo $d) $stage }
 Copy-Item (Join-Path $repo "licenses\egui-fonts\*.txt") (Join-Path $stage "licenses\egui-fonts")
+# The interface fonts compiled into the exe (ui/theme.rs): their OFL texts travel with it.
+Copy-Item (Join-Path $rust "assets\OFL-*.txt") (Join-Path $stage "licenses\fonts")
 foreach ($f in $defaults) { Copy-Item (Join-Path $repo "data\$f") (Join-Path $stage "data") }
 foreach ($f in $outlines) { Copy-Item (Join-Path $repo "data\ne_cache\$f") (Join-Path $stage "data\ne_cache") }
 

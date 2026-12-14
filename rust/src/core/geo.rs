@@ -484,6 +484,12 @@ impl GeoLocator {
         }
     }
 
+    /// The AS number that owns `ip` in the ASN database, if one is loaded.
+    pub fn asn_number(&self, ip: &str) -> Option<u32> {
+        let addr: IpAddr = normalize_ip(ip).parse().ok()?;
+        self.asn_reader.as_ref()?.lookup::<AsnRecord>(addr).ok()?.autonomous_system_number
+    }
+
     fn asn_only(&self, ip_str: &str) -> GeoInfo {
         let asn = self.asn_lookup(ip_str);
         GeoInfo { asn, ..Default::default() }
@@ -559,6 +565,17 @@ mod tests {
         let g = info("GeoLite2-City", 0);
         assert_eq!(g.name(), "GeoLite2 City");
         assert!(g.attribution().map_or(false, |a| a.contains("MaxMind")), "the GeoLite2 licence's notice");
+    }
+
+    #[test]
+    fn asn_number_reads_the_database() {
+        let g = GeoLocator::new(Path::new("data"));
+        if !g.has_asn_database() { return; } // no ASN database in this checkout
+        // The soak's rundll32 address (Microsoft), Google's resolver, and no answer for a LAN one.
+        assert_eq!(g.asn_number("48.211.4.16"), Some(8075));
+        assert_eq!(g.asn_number("::ffff:8.8.8.8"), Some(15169));
+        assert_eq!(g.asn_number("192.168.1.1"), None);
+        assert_eq!(g.asn_number("not an address"), None);
     }
 
     #[test]

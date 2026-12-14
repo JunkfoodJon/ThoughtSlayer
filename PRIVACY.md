@@ -44,7 +44,11 @@ ThoughtSlayer reads these to do its job. None of it leaves the PC.
 - **The clipboard,** only to catch "clipper" malware that swaps a copied wallet address.
   Only short text (up to 128 characters) that looks like a wallet address is examined.
   Clipboard text isn't saved, and an alert shows only the first and last few characters
-  of the address.
+  of the address. Text that a web browser put on the clipboard (up to 8,192 characters)
+  is also checked for the shape of a "paste this into Run" command. It is judged in
+  memory and dropped there; an alert says what the command would do, never the text.
+- **The system's block filters,** to notice one that silences security software or
+  ThoughtSlayer itself.
 - **Access to browser password and cookie files.** Kernel file events tell the app when
   a program opens them. It sees the file names and never the contents. This needs
   Administrator.
@@ -77,9 +81,13 @@ removes only the files the app created.
 It changes nothing on its own. Each of these happens only after you ask for it, is
 named in the confirmation, is logged in ACTIONS → history, and can be undone there:
 
-- **Windows Firewall rules** for blocks, closed ports and freezes. Every rule's name
-  starts with `ThoughtSlayer`, so you can always find it in Windows' own firewall
-  settings.
+- **Blocks and freezes** are Windows Filtering Platform filters. Windows Defender
+  Firewall's window doesn't show them, so ALERTS → FIREWALL lists every one. Blocks the
+  app makes on its own (tripwires, armed playbooks) end when it closes.
+- **Closed ports** are Windows Firewall rules. Every rule's name starts with
+  `ThoughtSlayer`, so you can always find it in Windows' own firewall settings.
+- **Start with Windows** (off by default): a scheduled task named `ThoughtSlayer` that
+  starts the app when you sign in. Switching it off, or uninstalling, deletes the task.
 - **Freezing a program.** The program is paused (suspended, so no work is lost) and cut
   off from the network until you thaw it or the timer runs out.
 - **Ending a connection** you picked.

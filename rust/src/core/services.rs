@@ -12,10 +12,17 @@
 //! snapshot didn't cover shows up, at most once per `MIN_REFRESH_SECS`. When
 //! nothing new appears, nothing runs.
 //!
-//! Local only: one OS call, nothing leaves the machine.
+//! For a process hosting several services, the worker also asks Windows
+//! which service owns each of its sockets, and reads each service's identity
+//! once (`service_identity`): what it does, the account it runs as, and who
+//! signed its code. Both only when a new process or socket appears.
+//!
+//! Local only: OS calls, nothing leaves the machine.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
+
+use crate::core::service_identity::{self, ServiceIdentity, SockKey};
 
 /// Never re-enumerate more often than this.
 pub const MIN_REFRESH_SECS: f64 = 5.0;
@@ -24,6 +31,10 @@ pub const MIN_REFRESH_SECS: f64 = 5.0;
 const RECHECK_SECS: f64 = 120.0;
 /// Bound on PIDs tracked (a machine runs a few hundred processes).
 const MAX_PIDS: usize = 4096;
+/// Bound on sockets remembered as asked about.
+const MAX_SOCKS: usize = 16_384;
+/// Bound on service identities kept (a machine has a few hundred services).
+const MAX_IDS: usize = 2048;
 
 /// One running service.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +94,23 @@ pub fn build_map(raw: Vec<(u32, String, String, u32)>) -> ServiceMap {
     map
 }
 
+/// One worker pass: the service list, and the owner tags of the sockets of
+/// the watched processes that host several services.
+struct Snapshot {
+    raw:  Vec<(u32, String, String, u32)>,
+    tags: Vec<(SockKey, String)>,
+    /// Every socket of those processes the pass saw, named or not.
+    seen: Vec<SockKey>,
+}
+
+/// What the worker sends back.
+enum Answer {
+    Snapshot(Result<Snapshot, String>),
+    /// Identities, sent after the snapshot: signature checks are slow and
+    /// the service list shouldn't wait for them.
+    Identities(Vec<ServiceIdentity>),
+}
+
 /// Keeps a PID → services snapshot fresh with the least work: the app calls
 /// `observe(pid)` when a connection from a PID appears and `drain()` every
 /// frame. With no new PIDs, nothing is enumerated.
@@ -97,8 +125,17 @@ pub struct ServiceWatcher {
     last_req:    f64,
     in_flight:   bool,
     want:        bool,
-    tx:          Option<Sender<()>>,
-    rx:          Option<Receiver<Result<Vec<(u32, String, String, u32)>, String>>>,
+    tx:          Option<Sender<HashSet<u32>>>,
+    rx:          Option<Receiver<Answer>>,
+    /// Socket → the service Windows says opened it (key name).
+    sockets:     HashMap<SockKey, String>,
+    /// Sockets a pass already looked at (so they aren't asked about again).
+    sock_seen:   HashSet<SockKey>,
+    /// Sockets observed, not yet covered by a request.
+    sock_pending: HashSet<SockKey>,
+    sock_covering: HashSet<SockKey>,
+    /// Service key name → identity.
+    ids:         HashMap<String, ServiceIdentity>,
     /// Bumped whenever the map changes (the table re-reads it then).
     pub gen:     u64,
     /// The last failure, for the log (None = working).
@@ -111,15 +148,19 @@ impl Default for ServiceWatcher {
 
 impl ServiceWatcher {
     pub fn new() -> Self {
-        let (req_tx, req_rx) = mpsc::channel::<()>();
+        let (req_tx, req_rx) = mpsc::channel::<HashSet<u32>>();
         let (res_tx, res_rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("services".into())
             .spawn(move || {
-                while req_rx.recv().is_ok() {
-                    // Coalesce requests queued while the last one ran.
-                    while req_rx.try_recv().is_ok() {}
-                    if res_tx.send(enumerate()).is_err() { break; }
+                // Services whose identity was already read (once per session).
+                let mut done: HashSet<String> = HashSet::new();
+                while let Ok(mut watched) = req_rx.recv() {
+                    // Coalesce requests queued while the last one ran: the newest wins.
+                    while let Ok(w) = req_rx.try_recv() { watched = w; }
+                    let (answer, names) = pass(&watched, &mut done);
+                    if res_tx.send(Answer::Snapshot(answer)).is_err() { break; }
+                    if !names.is_empty() && res_tx.send(Answer::Identities(service_identity::identify(&names))).is_err() { break; }
                 }
             })
             .is_ok();
@@ -133,6 +174,11 @@ impl ServiceWatcher {
             want: true, // first snapshot as soon as the app starts
             tx: spawned.then_some(req_tx),
             rx: spawned.then_some(res_rx),
+            sockets: HashMap::new(),
+            sock_seen: HashSet::new(),
+            sock_pending: HashSet::new(),
+            sock_covering: HashSet::new(),
+            ids: HashMap::new(),
             gen: 0,
             error: None,
         }
@@ -151,15 +197,52 @@ impl ServiceWatcher {
         }
     }
 
+    /// Note a socket seen on the wire. A process hosting several services
+    /// gets its sockets' owners asked for (rate-limited, once per socket).
+    pub fn observe_socket(&mut self, key: SockKey) {
+        if self.map.get(&key.0).map_or(true, |v| v.len() < 2) { return; }
+        if self.sockets.contains_key(&key) || self.sock_seen.contains(&key) { return; }
+        if self.sock_pending.len() < MAX_SOCKS && self.sock_pending.insert(key) {
+            self.want = true;
+        }
+    }
+
     /// Services hosted by `pid` (empty when none / not known yet).
     pub fn for_pid(&self, pid: u32) -> &[Service] {
         self.map.get(&pid).map_or(&[], |v| v.as_slice())
     }
 
+    /// The service a socket belongs to, when it is known exactly: Windows'
+    /// own owner tag, or the only service its process hosts.
+    pub fn socket_service(&self, key: SockKey) -> Option<Service> {
+        let hosted = self.for_pid(key.0);
+        if let Some(name) = self.sockets.get(&key) {
+            return Some(hosted.iter().find(|s| s.name.eq_ignore_ascii_case(name)).cloned()
+                .unwrap_or_else(|| Service { name: name.clone(), display: String::new() }));
+        }
+        match hosted { [one] => Some(one.clone()), _ => None }
+    }
+
+    /// Every socket → owner tag known now (the table re-reads it on `gen`).
+    pub fn socket_tags(&self) -> &HashMap<SockKey, String> { &self.sockets }
+
+    /// What a service is (None until its identity was read).
+    pub fn identity(&self, name: &str) -> Option<&ServiceIdentity> {
+        self.ids.get(name).or_else(|| self.ids.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v))
+    }
+
     pub fn map(&self) -> &ServiceMap { &self.map }
 
-    fn apply(&mut self, raw: Vec<(u32, String, String, u32)>, now: f64) -> bool {
-        let map = build_map(raw);
+    fn apply(&mut self, snap: Snapshot, now: f64) -> bool {
+        // The sockets this pass answered for, named or not, aren't asked again.
+        let covered = std::mem::take(&mut self.sock_covering);
+        if self.sock_seen.len() + covered.len() + snap.seen.len() > MAX_SOCKS { self.sock_seen.clear(); }
+        self.sock_seen.extend(covered);
+        self.sock_seen.extend(snap.seen);
+        let tags: HashMap<SockKey, String> = snap.tags.into_iter().collect();
+        let tags_changed = tags != self.sockets;
+        self.sockets = tags;
+        let map = build_map(snap.raw);
         // Every PID this snapshot answered for is "checked" — including the
         // ones hosting nothing, so a browser with 30 child PIDs costs one
         // snapshot, not one per child.
@@ -171,7 +254,7 @@ impl ServiceWatcher {
             v.truncate(MAX_PIDS);
             self.checked = v.into_iter().collect();
         }
-        if map != self.map {
+        if map != self.map || tags_changed {
             self.map = map;
             self.gen = self.gen.wrapping_add(1);
             true
@@ -180,25 +263,37 @@ impl ServiceWatcher {
         }
     }
 
+    fn apply_ids(&mut self, ids: Vec<ServiceIdentity>) -> bool {
+        if ids.is_empty() { return false; }
+        if self.ids.len() + ids.len() > MAX_IDS { self.ids.clear(); }
+        for id in ids { self.ids.insert(id.name.clone(), id); }
+        self.gen = self.gen.wrapping_add(1);
+        true
+    }
+
     /// Send a pending request (rate-limited) and apply a finished snapshot.
     /// Returns true when the map changed.
     pub fn drain(&mut self, now: f64) -> bool {
         let mut changed = false;
-        if let Some(rx) = &self.rx {
+        // Everything queued (a snapshot and its identities may both be waiting).
+        while let Some(rx) = &self.rx {
             match rx.try_recv() {
-                Ok(Ok(raw)) => {
+                Ok(Answer::Snapshot(Ok(snap))) => {
                     self.in_flight = false;
                     self.error = None;
-                    changed = self.apply(raw, now);
+                    changed |= self.apply(snap, now);
                 }
-                Ok(Err(e)) => {
+                Ok(Answer::Snapshot(Err(e))) => {
                     self.in_flight = false;
                     // Don't retry the same PIDs in a loop: they count as
                     // checked (asked again after RECHECK_SECS).
                     for p in std::mem::take(&mut self.covering) { self.checked.insert(p, now); }
+                    let socks = std::mem::take(&mut self.sock_covering);
+                    self.sock_seen.extend(socks);
                     self.error = Some(e);
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
+                Ok(Answer::Identities(ids)) => changed |= self.apply_ids(ids),
+                Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.in_flight = false;
                     self.rx = None;
@@ -206,23 +301,33 @@ impl ServiceWatcher {
                     self.want = true;
                     let c = std::mem::take(&mut self.covering);
                     self.pending.extend(c);
+                    let socks = std::mem::take(&mut self.sock_covering);
+                    self.sock_pending.extend(socks);
                 }
             }
         }
-        if self.want && !self.in_flight && now - self.last_req >= MIN_REFRESH_SECS {
+        if self.want && !self.in_flight && (now - self.last_req >= MIN_REFRESH_SECS || now < self.last_req) {
             self.last_req = now;
             self.want = false;
             let p: Vec<u32> = self.pending.drain().collect();
             self.covering.extend(p);
-            let sent = self.tx.as_ref().map_or(false, |tx| tx.send(()).is_ok());
+            let socks: Vec<SockKey> = self.sock_pending.drain().collect();
+            self.sock_covering.extend(socks);
+            let watched: HashSet<u32> = self.checked.keys().chain(self.covering.iter()).copied().collect();
+            let sent = self.tx.as_ref().map_or(false, |tx| tx.send(watched.clone()).is_ok());
             if sent {
                 self.in_flight = true;
             } else {
-                // Worker gone — ask synchronously (rare; slower but never stuck).
-                match enumerate() {
-                    Ok(raw) => changed |= self.apply(raw, now),
+                // Worker gone — ask synchronously (rare; slower but never
+                // stuck). Identities wait for a worker: signature checks are
+                // too slow for this thread.
+                let mut done: HashSet<String> = self.ids.keys().cloned().collect();
+                match pass(&watched, &mut done).0 {
+                    Ok(snap) => changed |= self.apply(snap, now),
                     Err(e) => {
                         for p in std::mem::take(&mut self.covering) { self.checked.insert(p, now); }
+                        let socks = std::mem::take(&mut self.sock_covering);
+                        self.sock_seen.extend(socks);
                         self.error = Some(e);
                     }
                 }
@@ -237,15 +342,39 @@ impl ServiceWatcher {
     pub fn retain_pids(&mut self, live: &HashSet<u32>) -> bool {
         self.checked.retain(|p, _| live.contains(p));
         self.pending.retain(|p| live.contains(p));
-        let before = self.map.len();
+        self.sock_seen.retain(|k| live.contains(&k.0));
+        self.sock_pending.retain(|k| live.contains(&k.0));
+        let before = (self.map.len(), self.sockets.len());
         self.map.retain(|p, _| live.contains(p));
-        if self.map.len() != before {
+        self.sockets.retain(|k, _| live.contains(&k.0));
+        if (self.map.len(), self.sockets.len()) != before {
             self.gen = self.gen.wrapping_add(1);
             true
         } else {
             false
         }
     }
+}
+
+/// One worker pass: the service list; the owner tags of the sockets of
+/// watched processes hosting several services (one service = already
+/// exact); and the names of watched services not identified yet (`done`
+/// remembers them, bounded).
+fn pass(watched: &HashSet<u32>, done: &mut HashSet<String>) -> (Result<Snapshot, String>, Vec<String>) {
+    let raw = match enumerate() { Ok(r) => r, Err(e) => return (Err(e), Vec::new()) };
+    let map = build_map(raw.clone());
+    let multi: HashSet<u32> = map.iter().filter(|(p, v)| v.len() >= 2 && watched.contains(p)).map(|(p, _)| *p).collect();
+    let (tags, seen) = service_identity::owner_tags(&multi);
+    if done.len() > MAX_IDS { done.clear(); }
+    let mut names: Vec<String> = Vec::new();
+    for (p, v) in &map {
+        if !watched.contains(p) { continue; }
+        for s in v { if done.insert(s.name.clone()) { names.push(s.name.clone()); } }
+    }
+    // Tags name the service that opened a socket; that can be a service the
+    // snapshot puts elsewhere — identify those too.
+    for (_, n) in &tags { if done.insert(n.clone()) { names.push(n.clone()); } }
+    (Ok(Snapshot { raw, tags, seen }), names)
 }
 
 // ── FFI ────────────────────────────────────────────────────────────

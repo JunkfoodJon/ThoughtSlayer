@@ -23,7 +23,6 @@
 //! (`data/remote_sessions.json`, bounded by the fixed tool list).
 
 use std::collections::{HashMap, VecDeque};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -317,7 +316,8 @@ pub struct RemoteSessions {
 impl RemoteSessions {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join("remote_sessions.json");
-        let file = match fs::read_to_string(&path) {
+        // `read_store`: missing = fresh start; there but unreadable = moved aside.
+        let file = match crate::utils::fsx::read_store(&path).ok_or(()) {
             Ok(t) => match serde_json::from_str::<SessionsFile>(&t) {
                 Ok(f) => f,
                 Err(_) => { crate::utils::fsx::quarantine(&path); SessionsFile::default() }

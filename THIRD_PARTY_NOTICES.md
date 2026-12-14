@@ -23,6 +23,17 @@ embedded in the program:
 | Noto Emoji | SIL Open Font License 1.1 | [licenses/egui-fonts/OFL.txt](licenses/egui-fonts/OFL.txt) |
 | emoji-icon-font | MIT | [licenses/egui-fonts/emoji-icon-font-mit-license.txt](licenses/egui-fonts/emoji-icon-font-mit-license.txt) |
 
+### Interface fonts
+
+ThoughtSlayer's own interface fonts are embedded in the program too:
+
+| Font | License | Text |
+|---|---|---|
+| JetBrains Mono (Regular, Medium) | SIL Open Font License 1.1 | [rust/assets/OFL-JetBrainsMono.txt](rust/assets/OFL-JetBrainsMono.txt) |
+| VT323 | SIL Open Font License 1.1 | [rust/assets/OFL-VT323.txt](rust/assets/OFL-VT323.txt) |
+
+The installer and portable zip carry these texts in `licenses\fonts\`.
+
 Anyone redistributing a built `thoughtslayer.exe` should include these license texts.
 
 ### Rust crates

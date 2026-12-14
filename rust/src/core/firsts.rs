@@ -73,7 +73,8 @@ pub fn day_of(ts: f64) -> i64 {
 impl FirstsLog {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join("new_today.json");
-        let items = match fs::read_to_string(&path) {
+        // `read_store`: missing = fresh start; there but unreadable = moved aside.
+        let items = match crate::utils::fsx::read_store(&path).ok_or(()) {
             Ok(t) => match serde_json::from_str::<FirstsFile>(&t) {
                 Ok(f) => f.items.into_iter().collect(),
                 Err(_) => { let _ = crate::utils::fsx::quarantine(&path); VecDeque::new() }

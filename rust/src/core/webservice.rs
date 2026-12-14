@@ -68,7 +68,27 @@ pub const SERVICES: &[Service] = &[
     Service { suffix: "hopto.org", label: "a dynamic-DNS name", base: 50, owners: &[] },
     Service { suffix: "workers.dev", label: "a free hosting subdomain", base: 45, owners: &[] },
     Service { suffix: "pages.dev", label: "a free hosting subdomain", base: 45, owners: &[] },
+    // Public blockchain nodes (BATCH5 I-2): some malware reads its server
+    // address from a smart contract ("EtherHiding"), which can't be taken down.
+    Service { suffix: "infura.io", label: CHAIN, base: 55, owners: WALLETS },
+    Service { suffix: "g.alchemy.com", label: CHAIN, base: 55, owners: WALLETS },
+    Service { suffix: "publicnode.com", label: CHAIN, base: 55, owners: WALLETS },
+    Service { suffix: "llamarpc.com", label: CHAIN, base: 55, owners: WALLETS },
+    Service { suffix: "drpc.org", label: CHAIN, base: 55, owners: WALLETS },
+    Service { suffix: "1rpc.io", label: CHAIN, base: 55, owners: WALLETS },
+    Service { suffix: "rpc.ankr.com", label: CHAIN, base: 55, owners: WALLETS },
+    Service { suffix: "cloudflare-eth.com", label: CHAIN, base: 55, owners: WALLETS },
+    Service { suffix: "polygon-rpc.com", label: CHAIN, base: 55, owners: WALLETS },
+    Service { suffix: "bsc-dataseed.binance.org", label: CHAIN, base: 55, owners: WALLETS },
+    Service { suffix: "bsc-dataseed.bnbchain.org", label: CHAIN, base: 55, owners: WALLETS },
+    Service { suffix: "data-seed-prebsc-1-s1.binance.org", label: CHAIN, base: 55, owners: WALLETS },
+    Service { suffix: "bsc-testnet-rpc.publicnode.com", label: CHAIN, base: 55, owners: WALLETS },
+    Service { suffix: "api.mainnet-beta.solana.com", label: CHAIN, base: 55, owners: WALLETS },
 ];
+
+const CHAIN: &str = "a public blockchain node";
+/// Desktop wallets (browser wallets pass as the browser).
+const WALLETS: &[&str] = &["exodus.exe", "ledger live.exe", "trezor suite.exe", "frame.exe", "rabby.exe"];
 
 /// Browsers can reach anything the user browses to.
 pub const BROWSERS: &[&str] = &[
@@ -142,7 +162,11 @@ impl WebServiceWatch {
         let proc_l = who.process.trim().to_ascii_lowercase();
         if proc_l.is_empty() || proc_l == "svchost.exe"
             || crate::core::process_resolver::is_placeholder_name(&proc_l) { return None; }
-        if is_owner(svc, &proc_l) { return None; }
+        // A name passes only with a signature behind it, or when nothing is
+        // known and there is no file to check: an unsigned "chrome.exe" in
+        // Temp is not Chrome. A verdict still pending waits below, like any
+        // other program's.
+        if is_owner(svc, &proc_l) && (who.signed == Some(true) || (who.signed.is_none() && who.path.is_empty())) { return None; }
         if self.reported.contains(&(proc_l.clone(), svc.suffix)) { return None; }
         if who.signed.is_none() && !who.path.is_empty() {
             self.pending.retain(|p| now - p.ts < PENDING_SECS);
@@ -153,20 +177,26 @@ impl WebServiceWatch {
         self.reported.insert((proc_l.clone(), svc.suffix));
         if self.reported.len() > 4000 { self.reported.clear(); }
         let unsigned = who.signed == Some(false);
+        // PowerShell posting to a Telegram bot is signed by Microsoft: a
+        // script host is judged by what it does, not by its signature.
+        let script = crate::core::tracker::is_script_host(&proc_l);
         let mut sev = svc.base as u32;
-        if unsigned { sev += 15; }
+        if unsigned || script { sev += 15; }
         if who.fresh_download { sev += 10; }
         let sev = sev.min(90) as u8;
         let whose = match who.signed {
+            _ if script => "a script host: it runs whatever it is handed",
             Some(false) => "an unsigned program",
             Some(true) => "a signed program",
             None => "a program",
         };
+        let why = if svc.label == CHAIN { "Some malware reads where to call home from a public blockchain, and this isn't a wallet app or a browser" }
+                  else { "Stolen data is often sent out through services like this, and it isn't that service's own app or a browser" };
         let detail = format!(
-            "WEB-SERVICE: {} ({}) looked up {} \u{2014} {}. Stolen data is often sent out through services like this, and it isn't that service's own app or a browser{}",
-            who.process, whose, host.trim().to_ascii_lowercase(), svc.label,
+            "WEB-SERVICE: {} ({}) looked up {} \u{2014} {}. {}{}",
+            who.process, whose, host.trim().to_ascii_lowercase(), svc.label, why,
             if who.fresh_download { "; it was also downloaded recently" } else { "" });
-        Some(WebServiceFinding { severity: sev, loud: unsigned, service: svc.label, detail })
+        Some(WebServiceFinding { severity: sev, loud: unsigned || script, service: svc.label, detail })
     }
 
     /// The signature verdict for `path` landed: judge the lookups that waited.
@@ -200,6 +230,34 @@ mod tests {
     }
 
     #[test]
+    fn an_owners_name_passes_only_with_a_signature() {
+        let tmp = r"C:\Users\a\AppData\Local\Temp\telegram.exe";
+        // Unsigned, wearing the owner's name: judged like any unsigned program.
+        let mut w = WebServiceWatch::new();
+        let f = w.observe("api.telegram.org", &Looker { process: "telegram.exe", path: tmp, signed: Some(false), fresh_download: false }, 0.0)
+            .expect("an unsigned namesake is judged");
+        assert!(f.severity >= 85, "{f:?}");
+        // Verdict pending: it waits, and is judged when the verdict is "unsigned"…
+        let mut w = WebServiceWatch::new();
+        assert!(w.observe("api.telegram.org", &Looker { process: "telegram.exe", path: tmp, signed: None, fresh_download: false }, 0.0).is_none());
+        assert_eq!(w.on_verdict(tmp, false, false, 1.0).len(), 1);
+        // …and passes when it is signed.
+        let mut w = WebServiceWatch::new();
+        assert!(w.observe("api.telegram.org", &Looker { process: "telegram.exe", path: tmp, signed: None, fresh_download: false }, 0.0).is_none());
+        assert!(w.on_verdict(tmp, true, false, 1.0).is_empty());
+    }
+
+    #[test]
+    fn a_blockchain_node_is_judged_unless_a_wallet_or_browser_asks() {
+        let mut w = WebServiceWatch::new();
+        let f = w.observe("bsc-testnet-rpc.publicnode.com", &who("update.exe", Some(false)), 0.0).expect("judged");
+        assert!(f.loud && f.severity == 70 && f.detail.contains("call home"), "{f:?}");
+        assert!(w.observe("mainnet.infura.io", &who("chrome.exe", Some(true)), 0.0).is_none());
+        assert!(w.observe("eth.llamarpc.com", &who("Exodus.exe", Some(true)), 0.0).is_none());
+        assert!(match_service("binance.org").is_none(), "only the node hosts, not the exchange");
+    }
+
+    #[test]
     fn owners_and_browsers_are_never_judged() {
         let mut w = WebServiceWatch::new();
         assert!(w.observe("api.telegram.org", &who("Telegram.exe", Some(true)), 0.0).is_none());
@@ -207,6 +265,15 @@ mod tests {
         assert!(w.observe("raw.githubusercontent.com", &who("git.exe", Some(true)), 0.0).is_none());
         assert!(w.observe("api.telegram.org", &who("svchost.exe", Some(true)), 0.0).is_none(), "unknown resolver");
         assert!(w.observe("api.telegram.org", &who("<exited>", None), 0.0).is_none());
+    }
+
+    #[test]
+    fn a_signed_script_host_is_judged_by_what_it_does() {
+        // PowerShell is signed by Microsoft; posting to a Telegram bot is still exfiltration-shaped.
+        let mut w = WebServiceWatch::new();
+        let f = w.observe("api.telegram.org", &who("powershell.exe", Some(true)), 0.0).expect("judged");
+        assert!(f.loud && f.severity >= 85, "{:?}", f);
+        assert!(f.detail.contains("script host"));
     }
 
     #[test]

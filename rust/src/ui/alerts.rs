@@ -79,9 +79,14 @@ fn extract_exe_name(msg: &str) -> Option<String> {
     // A browser's duplicate-download suffix belongs to the name:
     // "AnyDesk (1).exe" is the program, not "(1).exe".
     let core_end = dup_suffix_start(head).unwrap_or(head.len());
+    // Past the last character that can't be in a name. That character may be
+    // several bytes long ("™", a full-width bracket, a no-break space):
+    // `+ 1` landed inside it and the slice below panicked — a program could
+    // crash the alert list just by its name.
     let start = head[..core_end]
-        .rfind(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.')
-        .map(|i| i + 1)
+        .char_indices().rev()
+        .find(|(_, c)| !c.is_alphanumeric() && *c != '_' && *c != '-' && *c != '.')
+        .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
     if start >= core_end {
         return None; // no name before ".exe" (e.g. "(1).exe", "x (beta).exe")
@@ -234,8 +239,20 @@ impl AlertPanel {
     /// All alerts, oldest first.
     pub fn entries(&self) -> &[AlertEntry] { &self.entries }
 
-    /// Changes whenever an alert is added (for caches keyed on the list).
+    /// Changes whenever an alert is added or edited (for caches keyed on the list).
     pub fn next_id(&self) -> u64 { self.next_id }
+
+    /// The id of the newest alert.
+    pub fn last_id(&self) -> Option<u64> { self.entries.last().map(|e| e.id) }
+
+    /// Re-word one alert in place (a repeat count on it). False if it has
+    /// been evicted or removed.
+    pub fn set_message(&mut self, id: u64, message: String) -> bool {
+        let Some(e) = self.entries.iter_mut().find(|e| e.id == id) else { return false };
+        e.message = message;
+        self.next_id += 1; // caches keyed on next_id see the change
+        true
+    }
 
     /// Remove a single entry by its stable id (no-op if already evicted).
     pub fn remove_entry(&mut self, id: u64) {
@@ -255,7 +272,7 @@ impl AlertPanel {
             let scroll_color = if self.auto_scroll { theme::P_PHOSPHOR } else { theme::COLOR_TEXT_DIM };
             if ui.add(egui::Button::new(
                 egui::RichText::new(scroll_label)
-                    .color(scroll_color).monospace().size(9.0),
+                    .color(scroll_color).monospace().size(theme::FS_XS),
             ).fill(egui::Color32::from_rgb(10, 10, 8))
             .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(40, 38, 28))))
             .clicked() {
@@ -299,27 +316,27 @@ impl AlertPanel {
                     ui.label(
                         egui::RichText::new(&ts_clone)
                             .color(theme::COLOR_TEXT_DIM)
-                            .monospace().size(10.0)
+                            .monospace().size(theme::FS_SM)
                     );
                     // Hover: the full message, then what it means in plain words.
                     let explain = |ui: &mut egui::Ui| {
                         ui.set_max_width(460.0);
-                        ui.label(egui::RichText::new(&msg_clone).monospace().size(10.0).color(theme::COLOR_TEXT));
+                        ui.label(egui::RichText::new(&msg_clone).monospace().size(theme::FS_SM).color(theme::COLOR_TEXT));
                         if let Some(g) = guide {
                             ui.separator();
                             ui.label(egui::RichText::new(crate::ui::field_guide::hover_text(g))
-                                .monospace().size(9.5).color(theme::COLOR_TEXT_DIM));
+                                .monospace().size(theme::FS_XS).color(theme::COLOR_TEXT_DIM));
                         }
                     };
                     ui.label(
                         egui::RichText::new(format!("[{}]", tag_label))
                             .color(tag_color)
-                            .monospace().size(10.0)
+                            .monospace().size(theme::FS_SM)
                     ).on_hover_ui(explain);
                     ui.add(egui::Label::new(
                         egui::RichText::new(&msg_clone)
                             .color(theme::COLOR_TEXT)
-                            .monospace().size(10.0)
+                            .monospace().size(theme::FS_SM)
                     ).truncate()).on_hover_ui(explain);
                 });
 
@@ -333,7 +350,7 @@ impl AlertPanel {
                         } else {
                             msg_clone.clone()
                         })
-                        .color(theme::COLOR_TEXT_DIM).monospace().size(8.5).strong(),
+                        .color(theme::COLOR_TEXT_DIM).monospace().size(theme::FS_XS).strong(),
                     );
                     ui.separator();
 
@@ -401,6 +418,15 @@ impl AlertPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_multi_byte_symbol_before_the_name_does_not_panic() {
+        // The character before the name can be several bytes long.
+        assert_eq!(extract_exe_name("evil\u{A0}tool.exe \u{2192} 1.2.3.4:443").as_deref(), Some("tool.exe"));
+        assert_eq!(extract_exe_name("x\u{2122}.exe \u{2192} 1.2.3.4:443"), None);
+        assert_eq!(extract_exe_name("\u{8D44}\u{6599}\u{FF08}1\u{FF09}.exe went online"), None);
+        assert_eq!(extract_exe_name("chrome.exe \u{2192} 1.2.3.4:443").as_deref(), Some("chrome.exe"));
+    }
 
     #[test]
     fn clear_entry_targets_the_same_alert_after_eviction() {
